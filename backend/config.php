@@ -76,6 +76,7 @@ function getDB(): PDO {
             PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
         ]);
         ensureUserProfileColumns($pdo);
+        ensureFeedbackColumns($pdo);
         if (is_file($downFlag)) @unlink($downFlag);
         return $pdo;
     } catch (Throwable $e) {
@@ -100,6 +101,7 @@ function getDB(): PDO {
             seedDemoFeedback($pdo);
         }
         ensureUserProfileColumns($pdo);
+        ensureFeedbackColumns($pdo);
         return $pdo;
     }
 }
@@ -144,6 +146,54 @@ function ensureUserProfileColumns(PDO $pdo): void {
         if (!isset($existing[$name])) {
             $pdo->exec("ALTER TABLE users ADD COLUMN {$name} {$def}");
         }
+    }
+}
+
+/**
+ * Feedback upgrade for existing databases: general feedback (no booking needed),
+ * a public reply from staff / owner, and a "hidden" flag for spam or offensive posts.
+ */
+function ensureFeedbackColumns(PDO $pdo): void {
+    if ($pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'sqlite') {
+        $cols = [];
+        foreach ($pdo->query("PRAGMA table_info(feedback)")->fetchAll() as $c) $cols[$c['name']] = $c;
+        if (!$cols || (!(int)$cols['booking_id']['notnull'] && isset($cols['is_hidden']))) return;
+        // SQLite cannot change a NOT NULL column, so rebuild the table and copy the rows over
+        $pdo->exec("
+            CREATE TABLE feedback_new (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              booking_id INTEGER NULL UNIQUE,
+              customer_id INTEGER NOT NULL,
+              rating INTEGER NOT NULL,
+              comment TEXT NULL,
+              reply TEXT NULL,
+              replied_by INTEGER NULL,
+              replied_at TEXT NULL,
+              is_hidden INTEGER NOT NULL DEFAULT 0,
+              created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              FOREIGN KEY (booking_id) REFERENCES bookings(id) ON DELETE CASCADE,
+              FOREIGN KEY (customer_id) REFERENCES users(id)
+            );
+            INSERT INTO feedback_new (id, booking_id, customer_id, rating, comment, created_at)
+              SELECT id, booking_id, customer_id, rating, comment, created_at FROM feedback;
+            DROP TABLE feedback;
+            ALTER TABLE feedback_new RENAME TO feedback;
+        ");
+        return;
+    }
+    $cols = [];
+    foreach ($pdo->query("SHOW COLUMNS FROM feedback")->fetchAll() as $c) $cols[$c['Field']] = $c;
+    if (($cols['booking_id']['Null'] ?? 'YES') === 'NO') {
+        $pdo->exec("ALTER TABLE feedback MODIFY booking_id INT NULL");
+    }
+    $add = [
+        'reply' => 'VARCHAR(500) NULL',
+        'replied_by' => 'INT NULL',
+        'replied_at' => 'DATETIME NULL',
+        'is_hidden' => 'TINYINT(1) NOT NULL DEFAULT 0',
+    ];
+    foreach ($add as $name => $def) {
+        if (!isset($cols[$name])) $pdo->exec("ALTER TABLE feedback ADD COLUMN {$name} {$def}");
     }
 }
 
@@ -343,10 +393,14 @@ function initSqliteSchema(PDO $pdo): void {
 
         CREATE TABLE feedback (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
-          booking_id INTEGER NOT NULL UNIQUE,
+          booking_id INTEGER NULL UNIQUE,
           customer_id INTEGER NOT NULL,
           rating INTEGER NOT NULL,
           comment TEXT NULL,
+          reply TEXT NULL,
+          replied_by INTEGER NULL,
+          replied_at TEXT NULL,
+          is_hidden INTEGER NOT NULL DEFAULT 0,
           created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
           FOREIGN KEY (booking_id) REFERENCES bookings(id) ON DELETE CASCADE,
           FOREIGN KEY (customer_id) REFERENCES users(id)
@@ -555,6 +609,10 @@ function seedDemoFeedback(PDO $pdo): void {
         [7, 3, 2, 'L', 5, 4, 'Smooth booking on the website. Visor had a tiny scratch but staff noted it at pick-up so no charge.', false],
         [6, 1, 1, 'M', 1, 5, 'Fast and easy. The helmet smelled fresh, you can tell they sanitize every one.', true],
     ];
+    $replies = [
+        2 => 'Thanks Miguel! More open-face colors are arriving next month.',
+        4 => 'Thank you! That is why we check every helmet with you at pick-up.',
+    ];
     $insB = $pdo->prepare("INSERT INTO bookings (booking_no, customer_id, pickup_at, hours, due_at, picked_up_at, returned_at, status,
         rental_total, extras_total, fees_total, payment_method, payment_status, deposit_type, deposit_total, id_type, id_last4,
         deposit_status, deposit_refund, handled_by) VALUES (?, ?, ?, ?, ?, ?, ?, 'completed', ?, ?, 0, ?, 'paid', ?, ?, ?, ?, ?, ?, 2)");
@@ -575,6 +633,13 @@ function seedDemoFeedback(PDO $pdo): void {
         $pdo->prepare("UPDATE bookings SET booking_no = ? WHERE id = ?")->execute(['HH-' . (1040 + $bid), $bid]);
         $insH->execute([$bid, $type, $size, $rates[$type], $hours, $rental, $deposits[$type]]);
         $insF->execute([$bid, $cid, $stars, $comment, date('Y-m-d H:i:s', $pickTs + $hours * 3600 + 1800)]);
+        if (isset($replies[$i])) {
+            // Sample shop reply from staff Marco Reyes
+            $pdo->prepare("UPDATE feedback SET reply = ?, replied_by = 2, replied_at = ? WHERE id = ?")->execute([
+                $replies[$i],
+                date('Y-m-d H:i:s', $pickTs + $hours * 3600 + 7200), (int)$pdo->lastInsertId(),
+            ]);
+        }
     }
 }
 
@@ -743,4 +808,10 @@ function computeAvailableUnits(PDO $pdo, int $typeId, string $size, string $star
     $overlapping = (int)$stmtOverlap->fetchColumn();
 
     return max(0, $totalActive - $overlapping);
+}
+
+// Privacy: show "Rosa D." instead of the full name on public pages
+function publicName(string $fullName): string {
+    $parts = preg_split('/\s+/', trim($fullName));
+    return $parts[0] . (count($parts) > 1 ? ' ' . mb_strtoupper(mb_substr(end($parts), 0, 1)) . '.' : '');
 }

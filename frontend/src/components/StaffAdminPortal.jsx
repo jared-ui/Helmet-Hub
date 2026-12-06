@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import {
   LayoutDashboard, CalendarCheck, LogOut, LogIn, ShieldCheck, Package,
   DollarSign, Users, Settings, BarChart3, Search, QrCode, CheckCircle2,
-  AlertTriangle, Printer, Sparkles, RefreshCw, Plus, Camera, Check, Lock, Eye, UserCog, KeyRound
+  AlertTriangle, Printer, Sparkles, RefreshCw, Plus, Camera, Check, Lock, Eye, UserCog, KeyRound, MessageSquare
 } from 'lucide-react';
 import { apiRequest } from '../api';
 import { QRCodeSVG, StatusBadge, formatPHP, formatDateTime } from './QRCodeSVG';
@@ -56,6 +56,11 @@ export default function StaffAdminPortal({ user, onNotify }) {
   const [customers, setCustomers] = useState([]);
   const [customerSearch, setCustomerSearch] = useState('');
   const [resetResult, setResetResult] = useState(null); // { name, code, expires_at }
+  // Feedback page: staff + owner read and reply; staff can hide spam
+  const [feedbackList, setFeedbackList] = useState([]);
+  const [feedbackFilter, setFeedbackFilter] = useState('all'); // all | unreplied | replied | hidden
+  const [replyDrafts, setReplyDrafts] = useState({}); // { [feedback_id]: text }
+  const [editingReply, setEditingReply] = useState(null);
   const [newStaff, setNewStaff] = useState({ full_name: '', email: '', phone: '', password: '' });
 
   // Owner (admin) = view-only: sees every record but changes nothing.
@@ -86,6 +91,8 @@ export default function StaffAdminPortal({ user, onNotify }) {
       setStaffList(stData.staff || []);
       const cuData = await apiRequest('customers');
       setCustomers(cuData.customers || []);
+      const fbData = await apiRequest('feedback_manage');
+      setFeedbackList(fbData.feedback || []);
     } catch (err) {
       console.error(err);
     }
@@ -509,6 +516,8 @@ export default function StaffAdminPortal({ user, onNotify }) {
       </div>
     );
 
+  const unrepliedCount = feedbackList.filter((f) => !f.reply && Number(f.is_hidden) === 0).length;
+
   const navItems = [
     { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
     { id: 'bookings', label: 'Bookings', icon: CalendarCheck },
@@ -518,6 +527,7 @@ export default function StaffAdminPortal({ user, onNotify }) {
     { id: 'extras', label: 'Extras Stock', icon: Package },
     { id: 'pricing', label: 'Fees & Prices', icon: DollarSign },
     { id: 'customers', label: 'Customers', icon: Users },
+    { id: 'feedback', label: 'Feedback', icon: MessageSquare },
     { id: 'staff', label: 'Staff Accounts', icon: UserCog },
     { id: 'settings', label: 'Shop Settings', icon: Settings },
     { id: 'reports', label: 'Reports', icon: BarChart3 },
@@ -557,6 +567,9 @@ export default function StaffAdminPortal({ user, onNotify }) {
                   <Icon className="w-4 h-4 shrink-0" />
                   {item.label}
                 </span>
+                {item.id === 'feedback' && unrepliedCount > 0 && (
+                  <span className="ml-2 rounded-full bg-red-500 px-1.5 py-0.5 text-[10px] font-bold text-white">{unrepliedCount}</span>
+                )}
               </button>
             );
           })}
@@ -2269,6 +2282,197 @@ export default function StaffAdminPortal({ user, onNotify }) {
         {/* =============================================================== */}
         {/* 8. STAFF ACCOUNTS (one role only: Staff. Only the Owner adds staff) */}
         {/* =============================================================== */}
+        {section === 'feedback' && (() => {
+          const visible = feedbackList.filter((f) => Number(f.is_hidden) === 0);
+          const avg = visible.length ? visible.reduce((s, f) => s + Number(f.rating), 0) / visible.length : 0;
+          const shown = feedbackList.filter((f) => {
+            if (feedbackFilter === 'unreplied') return !f.reply && Number(f.is_hidden) === 0;
+            if (feedbackFilter === 'replied') return Boolean(f.reply);
+            if (feedbackFilter === 'hidden') return Number(f.is_hidden) === 1;
+            return true;
+          });
+          const act = async (body, okMsg) => {
+            try {
+              const r = await apiRequest('feedback_manage', { method: 'POST', body });
+              setFeedbackList(r.feedback || []);
+              onNotify(okMsg, 'success');
+              return true;
+            } catch (err) {
+              onNotify(err.message, 'error');
+              return false;
+            }
+          };
+          const sendReply = async (f) => {
+            const text = (replyDrafts[f.id] ?? '').trim();
+            if (!text) return onNotify('Write a reply first.', 'error');
+            if (await act({ sub_action: 'reply', feedback_id: f.id, reply: text }, 'Reply posted. The customer was notified.')) {
+              setEditingReply(null);
+              setReplyDrafts({ ...replyDrafts, [f.id]: '' });
+            }
+          };
+          return (
+            <div className="space-y-6">
+              <div>
+                <h2 className="font-heading font-extrabold text-2xl text-[#1F2328]">Customer Feedback</h2>
+                <p className="text-xs text-gray-500">
+                  Feedback from customers with accounts. Replies are shown publicly on the website under the feedback.
+                  {canEdit ? ' Hide spam or offensive posts.' : ' As the Owner you can read and reply.'}
+                </p>
+              </div>
+
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+                {[
+                  { label: 'Average rating', value: visible.length ? `${avg.toFixed(1)} ★` : '—', color: 'text-[#FF6B00]' },
+                  { label: 'Total feedback', value: feedbackList.length, color: 'text-[#1F2328]' },
+                  { label: 'Needs a reply', value: unrepliedCount, color: unrepliedCount ? 'text-[#D32F2F]' : 'text-[#1F2328]' },
+                  { label: 'Hidden from website', value: feedbackList.length - visible.length, color: 'text-[#1F2328]' },
+                ].map((k) => (
+                  <div key={k.label} className="bg-white rounded-card border border-gray-200 p-4 shadow-sm">
+                    <div className="text-xs text-gray-500 font-semibold">{k.label}</div>
+                    <div className={`font-heading font-extrabold text-2xl mt-1 ${k.color}`}>{k.value}</div>
+                  </div>
+                ))}
+              </div>
+
+              <div className="flex flex-wrap gap-2">
+                {[
+                  ['all', `All (${feedbackList.length})`],
+                  ['unreplied', `Needs reply (${unrepliedCount})`],
+                  ['replied', `Replied (${feedbackList.filter((f) => f.reply).length})`],
+                  ['hidden', `Hidden (${feedbackList.length - visible.length})`],
+                ].map(([k, label]) => (
+                  <button
+                    key={k}
+                    type="button"
+                    onClick={() => setFeedbackFilter(k)}
+                    className={`px-3 py-1.5 rounded-full text-xs font-bold border ${
+                      feedbackFilter === k ? 'bg-[#1F2328] text-white border-[#1F2328]' : 'bg-white text-gray-600 border-gray-300 hover:border-[#FF6B00]'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+
+              {shown.length === 0 ? (
+                <div className="bg-white rounded-card p-10 text-center border border-dashed border-gray-300 text-sm text-gray-500">
+                  No feedback here.
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+                  {shown.map((f) => {
+                    const hidden = Number(f.is_hidden) === 1;
+                    const editing = editingReply === f.id || (!f.reply && !hidden);
+                    return (
+                      <div
+                        key={f.id}
+                        className={`bg-white rounded-card border p-4 shadow-sm space-y-3 ${hidden ? 'border-dashed border-gray-300 opacity-70' : 'border-gray-200'}`}
+                      >
+                        <div className="flex items-start justify-between gap-3">
+                          <div>
+                            <div className="text-[#FF6B00] tracking-wider">
+                              {'★'.repeat(Number(f.rating))}
+                              <span className="text-gray-200">{'★'.repeat(5 - Number(f.rating))}</span>
+                            </div>
+                            <div className="text-sm font-semibold text-[#1F2328] mt-0.5">{f.customer_name}</div>
+                            <div className="text-[11px] text-gray-500">
+                              {f.customer_email} · {f.booking_no ? `Rental ${f.booking_no}` : 'General feedback'} · {formatDateTime(f.created_at)}
+                            </div>
+                          </div>
+                          <div className="flex flex-col items-end gap-1">
+                            {hidden && <span className="text-[10px] font-bold uppercase bg-gray-200 text-gray-600 px-2 py-0.5 rounded-full">Hidden</span>}
+                            {!f.reply && !hidden && <span className="text-[10px] font-bold uppercase bg-red-50 text-red-600 px-2 py-0.5 rounded-full">Needs reply</span>}
+                            {canEdit && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  act(
+                                    { sub_action: hidden ? 'unhide' : 'hide', feedback_id: f.id },
+                                    hidden ? 'Feedback is shown on the website again.' : 'Feedback hidden from the website.'
+                                  )
+                                }
+                                className="text-[11px] font-bold text-gray-500 hover:text-[#FF6B00]"
+                              >
+                                {hidden ? 'Show on website' : 'Hide from website'}
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        <p className="text-sm text-gray-700 bg-gray-50 rounded-lg px-3 py-2">{f.comment ? `“${f.comment}”` : 'No comment.'}</p>
+
+                        {f.reply && editingReply !== f.id && (
+                          <div className="border-l-4 border-[#FF6B00] bg-[#FFF4EB] rounded-r-lg px-3 py-2">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[11px] font-bold uppercase text-[#FF6B00]">
+                                Reply by {f.replied_by_name || 'HelmetHub'} {f.replied_by_role === 'admin' ? '(Owner)' : '(Staff)'} · {formatDateTime(f.replied_at)}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setReplyDrafts({ ...replyDrafts, [f.id]: f.reply });
+                                  setEditingReply(f.id);
+                                }}
+                                className="text-[11px] font-bold text-gray-500 hover:text-[#FF6B00]"
+                              >
+                                Edit
+                              </button>
+                            </div>
+                            <p className="text-sm text-gray-700 mt-1">{f.reply}</p>
+                          </div>
+                        )}
+
+                        {editing && (
+                          <div className="space-y-2">
+                            <textarea
+                              rows={2}
+                              value={replyDrafts[f.id] ?? ''}
+                              onChange={(e) => setReplyDrafts({ ...replyDrafts, [f.id]: e.target.value.slice(0, 500) })}
+                              placeholder={`Reply to ${String(f.customer_name || '').split(' ')[0]}… (shown publicly)`}
+                              className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm outline-none focus:border-[#FF6B00] resize-none"
+                            />
+                            <div className="flex items-center justify-end gap-2">
+                              {f.reply && (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      act({ sub_action: 'reply', feedback_id: f.id, reply: '' }, 'Reply removed.').then(
+                                        (ok) => ok && setEditingReply(null)
+                                      )
+                                    }
+                                    className="px-3 py-1.5 rounded-lg text-xs font-bold text-red-600 hover:bg-red-50"
+                                  >
+                                    Delete reply
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setEditingReply(null)}
+                                    className="px-3 py-1.5 rounded-lg border border-gray-300 text-xs font-bold"
+                                  >
+                                    Cancel
+                                  </button>
+                                </>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => sendReply(f)}
+                                className="px-4 py-1.5 rounded-lg bg-[#FF6B00] text-white text-xs font-bold hover:bg-[#e05e00]"
+                              >
+                                {f.reply ? 'Save reply' : 'Post reply'}
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          );
+        })()}
+
         {section === 'customers' && (() => {
           const q = customerSearch.trim().toLowerCase();
           const shown = customers.filter(

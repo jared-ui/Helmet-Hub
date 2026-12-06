@@ -6,6 +6,7 @@ import StaffAdminPortal from './components/StaffAdminPortal';
 import { QRCodeSVG, StatusBadge, formatPHP, formatDateTime } from './components/QRCodeSVG';
 import LegalModal from './components/LegalModal';
 import { printReceipt } from './components/receipt';
+import FeedbackModal from './components/FeedbackModal';
 
 export default function App() {
   // Visitors start signed out so customers sign in or create an account, and staff/admin sign in with their credentials
@@ -103,11 +104,19 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const [myFeedback, setMyFeedback] = useState([]);
+  const [showFeedbackModal, setShowFeedbackModal] = useState(false);
+  const loadMyFeedback = () =>
+    apiRequest('my_feedback')
+      .then((r) => setMyFeedback(r.feedback || []))
+      .catch(() => {});
+
   useEffect(() => {
     if (user && user.role === 'customer' && route === 'account') {
       apiRequest('bookings')
         .then((res) => setCustomerBookings(res.bookings || []))
         .catch(() => {});
+      loadMyFeedback();
     }
   }, [user, route]);
 
@@ -607,6 +616,7 @@ export default function App() {
     return (
       <main className="min-h-screen bg-[#f4f3ef] px-5 py-8 text-[#171815] sm:py-12 lg:px-10">
         <LegalModal doc={legalDoc} settings={shopSettings} onClose={() => setLegalDoc(null)} />
+        <FeedbackModal open={showFeedbackModal} onClose={() => setShowFeedbackModal(false)} onSubmitted={loadMyFeedback} onNotify={showToast} />
         <div className="mx-auto max-w-6xl space-y-8">
           <div className="flex items-center justify-between">
             <button
@@ -738,6 +748,54 @@ export default function App() {
                             Receipt
                           </button>
                         </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+
+              {/* MY FEEDBACK (with replies from staff / owner) */}
+              <section>
+                <div className="mb-4 flex items-center justify-between gap-3">
+                  <h2 className="text-2xl font-extrabold">My Feedback ({myFeedback.length})</h2>
+                  <button
+                    type="button"
+                    onClick={() => setShowFeedbackModal(true)}
+                    className="rounded-full bg-[#ff6b16] px-4 py-2 text-xs font-extrabold text-white hover:bg-[#e95608]"
+                  >
+                    ✎ Write feedback
+                  </button>
+                </div>
+                {myFeedback.length === 0 ? (
+                  <div className="rounded-2xl border border-dashed border-black/20 bg-white p-6 text-center text-sm text-black/50">
+                    You haven&apos;t written any feedback yet. Tell us how we did!
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    {myFeedback.map((f) => (
+                      <div key={f.id} className="rounded-2xl border border-black/8 bg-white p-4 shadow-sm">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-base tracking-wider text-[#ff6b16]">
+                            {'★'.repeat(f.rating)}
+                            <span className="text-black/15">{'★'.repeat(5 - f.rating)}</span>
+                          </span>
+                          <span className="text-xs text-black/45">
+                            {f.booking_no ? `Rental ${f.booking_no} · ` : ''}
+                            {formatDateTime(f.created_at)}
+                            {Number(f.is_hidden) === 1 && <b className="ml-2 text-red-600">Hidden by staff</b>}
+                          </span>
+                        </div>
+                        {f.comment && <p className="mt-2 text-sm text-black/70">“{f.comment}”</p>}
+                        {f.reply ? (
+                          <div className="mt-3 rounded-xl border-l-4 border-[#ff6b16] bg-[#fff4eb] px-3 py-2">
+                            <div className="text-[11px] font-extrabold uppercase tracking-wider text-[#ff6b16]">
+                              Reply from HelmetHub · {formatDateTime(f.replied_at)}
+                            </div>
+                            <p className="mt-1 text-sm text-black/70">{f.reply}</p>
+                          </div>
+                        ) : (
+                          <p className="mt-2 text-xs text-black/40">Waiting for a reply from the shop.</p>
+                        )}
                       </div>
                     ))}
                   </div>

@@ -132,14 +132,16 @@ try {
     // done by Staff. Enforced here on the server, so it cannot be bypassed from the browser.
     $viewer = currentUser($pdo);
     if ($viewer && $viewer['role'] === 'admin') {
-        $ownerCanView = ['catalog', 'me', 'bookings', 'booking', 'units', 'extras_manage', 'customers', 'public_reviews',
+        $ownerCanView = ['catalog', 'me', 'bookings', 'booking', 'units', 'extras_manage', 'customers', 'public_reviews', 'feedback_manage',
                          'staff_manage', 'settings_manage', 'dashboard_stats', 'notifications'];
         // sign in/out, mark own notifications read, and update the owner's own profile / password
         $ownerCanPost = ['login', 'logout', 'notifications', 'update_profile', 'change_password'];
-        // The one thing the Owner does: add new staff accounts
+        // The Owner can also add new staff accounts
         $ownerAddsStaff = $action === 'staff_manage' && ($body['sub_action'] ?? 'create') === 'create';
+        // ...and replies to customer feedback
+        $ownerReplies = $action === 'feedback_manage' && ($body['sub_action'] ?? '') === 'reply';
         $allowed = $method === 'GET' ? in_array($action, array_merge($ownerCanView, $ownerCanPost), true)
-                                     : (in_array($action, $ownerCanPost, true) || $ownerAddsStaff);
+                                     : (in_array($action, $ownerCanPost, true) || $ownerAddsStaff || $ownerReplies);
         if (!$allowed) {
             jsonResponse(['error' => 'The owner account is view-only. Staff handle bookings, helmets, prices and settings.'], 403);
         }
@@ -373,26 +375,101 @@ try {
             break;
         }
 
-        // Public: recent customer ratings for the homepage ("What riders say")
+        // -----------------------------------------------------------------
+        // FEEDBACK
+        //   public_reviews  : anyone (no account needed) reads feedback + shop replies
+        //   submit_feedback : customers with an account post feedback (see below)
+        //   my_feedback     : a customer's own feedback, with replies
+        //   feedback_manage : staff + owner read everything and reply; staff can hide spam
+        // -----------------------------------------------------------------
         case 'public_reviews': {
+            $limit = max(1, min(100, (int)($_GET['limit'] ?? 6)));
             $rows = $pdo->query("
-                SELECT f.rating, f.comment, f.created_at, u.full_name
+                SELECT f.id, f.rating, f.comment, f.created_at, f.booking_id, f.reply, f.replied_at, u.full_name
                 FROM feedback f JOIN users u ON u.id = f.customer_id
+                WHERE f.is_hidden = 0
                 ORDER BY f.id DESC
-                LIMIT 6
+                LIMIT {$limit}
             ")->fetchAll();
-            $avg = $pdo->query("SELECT AVG(rating) AS avg_rating, COUNT(*) AS total FROM feedback")->fetch();
+            $avg = $pdo->query("SELECT AVG(rating) AS avg_rating, COUNT(*) AS total FROM feedback WHERE is_hidden = 0")->fetch();
+            $stars = [];
+            foreach ($pdo->query("SELECT rating, COUNT(*) AS n FROM feedback WHERE is_hidden = 0 GROUP BY rating")->fetchAll() as $s) {
+                $stars[(int)$s['rating']] = (int)$s['n'];
+            }
             $reviews = array_map(function ($r) {
-                // Privacy: show first name + last initial only (e.g. "Rosa D.")
-                $parts = preg_split('/\s+/', trim($r['full_name']));
-                $display = $parts[0] . (count($parts) > 1 ? ' ' . mb_strtoupper(mb_substr(end($parts), 0, 1)) . '.' : '');
-                return ['rating' => (int)$r['rating'], 'comment' => $r['comment'], 'created_at' => $r['created_at'], 'name' => $display];
+                return [
+                    'id' => (int)$r['id'],
+                    'rating' => (int)$r['rating'],
+                    'comment' => $r['comment'],
+                    'created_at' => $r['created_at'],
+                    'name' => publicName($r['full_name']),
+                    'verified_rental' => $r['booking_id'] !== null,   // rated after a finished rental
+                    'reply' => $r['reply'],
+                    'replied_at' => $r['replied_at'],
+                ];
             }, $rows);
             jsonResponse([
                 'reviews' => $reviews,
                 'average' => $avg['total'] ? round((float)$avg['avg_rating'], 1) : null,
                 'total' => (int)$avg['total'],
+                'stars' => $stars,
             ]);
+            break;
+        }
+
+        case 'my_feedback': {
+            $me = requireRole($pdo, ['customer']);
+            $stmt = $pdo->prepare("
+                SELECT f.id, f.rating, f.comment, f.created_at, f.reply, f.replied_at, f.is_hidden, b.booking_no
+                FROM feedback f LEFT JOIN bookings b ON b.id = f.booking_id
+                WHERE f.customer_id = ?
+                ORDER BY f.id DESC
+            ");
+            $stmt->execute([$me['id']]);
+            jsonResponse(['feedback' => $stmt->fetchAll()]);
+            break;
+        }
+
+        case 'feedback_manage': {
+            $me = requireRole($pdo, ['staff', 'admin']);
+            if ($method === 'POST') {
+                $sub = $body['sub_action'] ?? '';
+                $fid = (int)($body['feedback_id'] ?? 0);
+                $stmt = $pdo->prepare("SELECT id, customer_id FROM feedback WHERE id = ?");
+                $stmt->execute([$fid]);
+                $fb = $stmt->fetch();
+                if (!$fb) jsonResponse(['error' => 'Feedback not found.'], 404);
+
+                if ($sub === 'reply') {
+                    // Staff AND the Owner can reply (the owner's only write besides adding staff)
+                    $reply = trim((string)($body['reply'] ?? ''));
+                    if (mb_strlen($reply) > 500) jsonResponse(['error' => 'Reply is too long (500 characters max).'], 400);
+                    if ($reply === '') {
+                        $pdo->prepare("UPDATE feedback SET reply = NULL, replied_by = NULL, replied_at = NULL WHERE id = ?")->execute([$fid]);
+                    } else {
+                        $now = date('Y-m-d H:i:s');
+                        $pdo->prepare("UPDATE feedback SET reply = ?, replied_by = ?, replied_at = ? WHERE id = ?")
+                            ->execute([$reply, $me['id'], $now, $fid]);
+                        $pdo->prepare("INSERT INTO notifications (user_id, booking_id, title, message, is_read, created_at) VALUES (?, NULL, ?, ?, 0, ?)")
+                            ->execute([$fb['customer_id'], 'HelmetHub replied to your feedback', mb_substr($reply, 0, 250), $now]);
+                    }
+                } elseif ($sub === 'hide' || $sub === 'unhide') {
+                    if ($me['role'] !== 'staff') jsonResponse(['error' => 'Only staff can hide feedback.'], 403);
+                    $pdo->prepare("UPDATE feedback SET is_hidden = ? WHERE id = ?")->execute([$sub === 'hide' ? 1 : 0, $fid]);
+                } else {
+                    jsonResponse(['error' => 'Unknown action.'], 400);
+                }
+            }
+            $rows = $pdo->query("
+                SELECT f.*, u.full_name AS customer_name, u.email AS customer_email, b.booking_no,
+                       r.full_name AS replied_by_name, r.role AS replied_by_role
+                FROM feedback f
+                JOIN users u ON u.id = f.customer_id
+                LEFT JOIN bookings b ON b.id = f.booking_id
+                LEFT JOIN users r ON r.id = f.replied_by
+                ORDER BY f.id DESC
+            ")->fetchAll();
+            jsonResponse(['feedback' => $rows]);
             break;
         }
 
@@ -1328,11 +1405,27 @@ try {
         // 8. CUSTOMER FEEDBACK & NOTIFICATIONS
         // -----------------------------------------------------------------
         case 'submit_feedback': {
-            $me = requireLogin($pdo);
+            // Only customers with an account can post feedback (visitors can only read it)
+            $me = requireRole($pdo, ['customer']);
+            if ($method !== 'POST') jsonResponse(['error' => 'Use POST.'], 405);
             $bookingId = (int)($body['booking_id'] ?? 0);
             $customerId = (int)$me['id'];
-            $rating = max(1, min(5, (int)($body['rating'] ?? 5)));
+            $rating = (int)($body['rating'] ?? 0);
+            if ($rating < 1 || $rating > 5) jsonResponse(['error' => 'Choose a rating from 1 to 5 stars.'], 400);
             $comment = mb_substr(trim($body['comment'] ?? ''), 0, 500);
+
+            if (!$bookingId) {
+                // General feedback (no rental needed)
+                if (mb_strlen($comment) < 5) jsonResponse(['error' => 'Please write a few words about your experience.'], 400);
+                $recent = $pdo->prepare("SELECT COUNT(*) FROM feedback WHERE customer_id = ? AND booking_id IS NULL AND created_at >= ?");
+                $recent->execute([$customerId, date('Y-m-d H:i:s', time() - 86400)]);
+                if ((int)$recent->fetchColumn() >= 3) {
+                    jsonResponse(['error' => 'You can post up to 3 feedback a day. Thank you!'], 429);
+                }
+                $pdo->prepare("INSERT INTO feedback (booking_id, customer_id, rating, comment, created_at) VALUES (NULL, ?, ?, ?, ?)")
+                    ->execute([$customerId, $rating, $comment, date('Y-m-d H:i:s')]);
+                jsonResponse(['message' => 'Thank you for your feedback!'], 201);
+            }
 
             $b = getFullBooking($pdo, $bookingId);
             if (!$b || (int)$b['customer_id'] !== $customerId) {

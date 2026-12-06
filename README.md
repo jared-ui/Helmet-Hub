@@ -78,10 +78,10 @@ New sign-ups and new staff accounts need a password of **at least 8 characters**
 - **Login = PHP session.** `login` verifies the bcrypt hash, then stores only `user_id` in `$_SESSION`. The browser gets an **HttpOnly** cookie (`HELMETHUBSESSID`), which JavaScript can not read or change.
 - **The server decides who you are.** Every protected endpoint loads the user from the session (`currentUser()` / `requireRole()` in `config.php`). Headers like `X-User-Role` and body fields like `staff_id` / `customer_id` are ignored, so a role can not be faked from the browser or Postman.
 - **Access rules**
-  - Public: `catalog`, `login`, `register`, `reset_password` (needs a reset code from staff), `public_reviews`
+  - Public: `catalog`, `login`, `register`, `reset_password` (needs a reset code from staff), `public_reviews` (anyone can read feedback and replies)
   - Any signed-in user: `me`, `logout`, `update_profile`, `change_password`, `create_booking`, `bookings`, `booking`, `cancel_booking`, `extend_booking`, `submit_feedback`, `notifications`. Customers only ever see or change **their own** bookings.
-  - **Owner (admin) = view-only:** can open every page (`bookings`, `booking`, `units`, `extras_manage`, `staff_manage`, `settings_manage`, `dashboard_stats`, `catalog`) but **every change returns `403`**, except one: the owner **adds new staff accounts** (`staff_manage`). Checked once at the top of `api.php`.
-  - **Staff** do all the work: `confirm_booking`, `pickup_booking`, `return_booking`, `units`, `extras_manage`, `pricing_manage`, `settings_manage`, `reset_demo_worked_example`, `reset_code`. Staff can see the staff list but cannot add staff (`403`).
+  - **Owner (admin) = view-only:** can open every page (`bookings`, `booking`, `units`, `extras_manage`, `staff_manage`, `settings_manage`, `dashboard_stats`, `catalog`) but **every change returns `403`**, except two: the owner **adds new staff accounts** (`staff_manage`) and **replies to customer feedback** (`feedback_manage` reply). Checked once at the top of `api.php`.
+  - **Staff** do all the work: `confirm_booking`, `pickup_booking`, `return_booking`, `units`, `extras_manage`, `pricing_manage`, `settings_manage`, `reset_demo_worked_example`, `reset_code`, `feedback_manage` (reply + hide spam). Staff can see the staff list but cannot add staff (`403`).
   - Staff accounts have exactly **one role: staff** (new accounts are always created as `staff`; the staff list shows staff only).
 - **Wrong passwords:** 5 wrong passwords in a row lock that account for 15 minutes (`users.failed_logins`, `users.locked_until`).
 - **Forgot password (no email needed):** the customer shows a valid ID at the shop, staff open **Customers → Reset code**, and the customer enters the 6-digit code on **Forgot password?**. The code is stored hashed, works once, expires in 30 minutes, and is cancelled after 5 wrong tries.
@@ -156,3 +156,4 @@ In the app: sign in as **Staff**, then **Reset Demo Data (HH-1042)**. Or in the 
 - **Account:** edit name / email / phone, change password, and a printable **receipt** for each booking (Print / Save as PDF).
 - **Shop address, phone and Facebook page** are edited by Staff in **Shop Settings** and update the website, receipts and map.
 - **Reports:** Today / Last 7 days / This month / All time filter, **Export CSV** (opens in Excel) and Print.
+- **Feedback:** customers with an account tap **Write feedback** (stars + comment, max 3 a day) on the homepage or their account; visitors can read all feedback but must sign in to write. Staff and the Owner reply from the **Feedback** page; replies show publicly under the feedback and the customer gets a notification. Staff can hide spam or offensive posts.

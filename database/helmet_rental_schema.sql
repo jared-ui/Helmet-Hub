@@ -214,13 +214,18 @@ CREATE TABLE notifications (
 -- 14. FEEDBACK ----------------------------------------------------------
 CREATE TABLE feedback (
   id           INT AUTO_INCREMENT PRIMARY KEY,
-  booking_id   INT NOT NULL UNIQUE,
+  booking_id   INT NULL UNIQUE,                    -- set when rating a finished rental; NULL = general feedback
   customer_id  INT NOT NULL,
   rating       TINYINT NOT NULL CHECK (rating BETWEEN 1 AND 5),
   comment      VARCHAR(500) NULL,
+  reply        VARCHAR(500) NULL,                  -- public reply from staff or the owner
+  replied_by   INT NULL,
+  replied_at   DATETIME NULL,
+  is_hidden    TINYINT(1) NOT NULL DEFAULT 0,      -- staff can hide spam / offensive posts from the website
   created_at   TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
   FOREIGN KEY (booking_id)  REFERENCES bookings(id) ON DELETE CASCADE,
-  FOREIGN KEY (customer_id) REFERENCES users(id)
+  FOREIGN KEY (customer_id) REFERENCES users(id),
+  FOREIGN KEY (replied_by)  REFERENCES users(id)
 );
 
 -- 15. SETTINGS (key / value) --------------------------------------------

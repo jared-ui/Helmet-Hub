@@ -3,6 +3,7 @@ import { apiRequest } from '../api';
 import { QRCodeSVG, StatusBadge, formatPHP, formatDateTime } from './QRCodeSVG';
 import LegalModal from './LegalModal';
 import { printReceipt } from './receipt';
+import FeedbackModal from './FeedbackModal';
 
 // "07:00" -> "7:00 AM"
 const fmt12 = (t = '00:00') => {
@@ -257,11 +258,22 @@ export default function CustomerPortal({
   }, [user]);
 
   // Homepage "What riders say" (real ratings customers left after returning)
-  useEffect(() => {
-    apiRequest('public_reviews')
+  const [showFeedbackModal, setShowFeedbackModal] = useState(false);
+  const [showAllReviews, setShowAllReviews] = useState(false);
+  const loadReviews = (all = showAllReviews) =>
+    apiRequest('public_reviews', { params: { limit: all ? 100 : 6 } })
       .then((r) => setReviews(r))
       .catch(() => {});
+  useEffect(() => {
+    loadReviews();
   }, []);
+
+  // Only customers with an account can write feedback; visitors are sent to sign in
+  const openFeedback = () => {
+    if (user) return setShowFeedbackModal(true);
+    onNotify('Please sign in or create an account to leave feedback.', 'info');
+    onNavigate('login');
+  };
 
   const helmetsList = useMemo(() => {
     if (catalog.helmet_types.length > 0) {
@@ -605,6 +617,7 @@ export default function CustomerPortal({
       setActiveBooking(res.booking);
       loadMyBookings();
       onNotify('Thank you for rating your ride!', 'success');
+      loadReviews();
     } catch (err) {
       onNotify(err.message, 'error');
     }
@@ -641,6 +654,9 @@ export default function CustomerPortal({
             </a>
             <a href="#safety" className="transition hover:text-[#ff8a49]">
               Safety
+            </a>
+            <a href="#reviews" className="transition hover:text-[#ff8a49]">
+              Feedback
             </a>
             {user && (
               <button
@@ -1204,42 +1220,106 @@ export default function CustomerPortal({
           </div>
         </section>
 
-        {/* REVIEWS: real ratings left by customers after a completed rental */}
-        {reviews.total > 0 && (
-          <section id="reviews" className="bg-[#f4f3ef] py-16 sm:py-20">
-            <div className="mx-auto max-w-[1200px] px-5">
-              <div className="flex flex-col items-start justify-between gap-4 sm:flex-row sm:items-end">
-                <div>
-                  <p className="eyebrow">What riders say</p>
-                  <h2 className="section-title">Rated by real customers</h2>
-                </div>
-                <div className="rounded-2xl bg-white px-5 py-3 shadow-sm">
-                  <span className="text-3xl font-extrabold">{reviews.average}</span>
-                  <span className="ml-1 text-lg text-[#ff6b16]">★</span>
-                  <span className="ml-2 text-sm text-black/50">
-                    from {reviews.total} rental{reviews.total === 1 ? '' : 's'}
-                  </span>
-                </div>
+        {/* FEEDBACK: everyone can read it; only customers with an account can write it; staff/owner replies show here */}
+        <section id="reviews" className="bg-[#f4f3ef] py-16 sm:py-20">
+          <div className="mx-auto max-w-[1200px] px-5">
+            <div className="flex flex-col items-start justify-between gap-5 lg:flex-row lg:items-end">
+              <div>
+                <p className="eyebrow">Customer feedback</p>
+                <h2 className="section-title">What riders say</h2>
+                <p className="mt-2 text-sm text-black/55">
+                  Real feedback from HelmetHub customers, with replies from our team.
+                </p>
               </div>
+              <div className="flex w-full flex-col gap-3 sm:w-auto sm:flex-row sm:items-stretch">
+                {reviews.total > 0 && (
+                  <div className="flex items-center gap-4 rounded-2xl bg-white px-5 py-3 shadow-sm">
+                    <div className="text-center">
+                      <div className="text-3xl font-extrabold leading-none">{reviews.average}</div>
+                      <div className="mt-1 text-sm text-[#ff6b16]">{'★'.repeat(Math.round(reviews.average || 0))}</div>
+                      <div className="text-[11px] text-black/45">{reviews.total} feedback</div>
+                    </div>
+                    <div className="space-y-0.5">
+                      {[5, 4, 3, 2, 1].map((n) => {
+                        const c = reviews.stars?.[n] || 0;
+                        return (
+                          <div key={n} className="flex items-center gap-2 text-[11px] text-black/50">
+                            <span className="w-3">{n}</span>
+                            <span className="h-1.5 w-24 overflow-hidden rounded-full bg-black/8">
+                              <span className="block h-full rounded-full bg-[#ff6b16]" style={{ width: `${(c / reviews.total) * 100}%` }} />
+                            </span>
+                            <span className="w-4 text-right">{c}</span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+                <button
+                  type="button"
+                  onClick={openFeedback}
+                  className="flex items-center justify-center gap-2 rounded-2xl bg-[#ff6b16] px-6 py-3.5 text-sm font-extrabold text-white shadow-sm hover:bg-[#e95608]"
+                >
+                  ✎ {user ? 'Write feedback' : 'Sign in to write feedback'}
+                </button>
+              </div>
+            </div>
+
+            {reviews.reviews.length === 0 ? (
+              <div className="mt-8 rounded-2xl border border-dashed border-black/20 bg-white p-10 text-center text-sm text-black/50">
+                No feedback yet. Be the first to tell us about your ride!
+              </div>
+            ) : (
               <div className="mt-8 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-                {reviews.reviews.map((r, i) => (
-                  <figure key={i} className="flex flex-col rounded-2xl border border-black/8 bg-white p-5 shadow-sm">
-                    <div className="text-lg tracking-wider text-[#ff6b16]" aria-label={`${r.rating} out of 5 stars`}>
-                      {'★'.repeat(r.rating)}
-                      <span className="text-black/15">{'★'.repeat(5 - r.rating)}</span>
+                {reviews.reviews.map((r) => (
+                  <figure key={r.id} className="flex flex-col rounded-2xl border border-black/8 bg-white p-5 shadow-sm">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="text-lg tracking-wider text-[#ff6b16]" aria-label={`${r.rating} out of 5 stars`}>
+                        {'★'.repeat(r.rating)}
+                        <span className="text-black/15">{'★'.repeat(5 - r.rating)}</span>
+                      </div>
+                      {r.verified_rental && (
+                        <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-bold text-emerald-700">
+                          ✓ Rented with us
+                        </span>
+                      )}
                     </div>
                     <blockquote className="mt-2 flex-1 text-sm leading-6 text-black/70">
                       {r.comment ? `“${r.comment}”` : 'Rated without a comment.'}
                     </blockquote>
-                    <figcaption className="mt-4 text-xs font-bold text-black/50">
+                    <figcaption className="mt-3 text-xs font-bold text-black/50">
                       {r.name} · {formatDateTime(r.created_at).split(',')[0]}
                     </figcaption>
+                    {r.reply && (
+                      <div className="mt-3 rounded-xl border-l-4 border-[#ff6b16] bg-[#fff4eb] px-3 py-2.5">
+                        <div className="text-[11px] font-extrabold uppercase tracking-wider text-[#ff6b16]">
+                          Reply from HelmetHub
+                        </div>
+                        <p className="mt-1 text-sm leading-5 text-black/70">{r.reply}</p>
+                      </div>
+                    )}
                   </figure>
                 ))}
               </div>
-            </div>
-          </section>
-        )}
+            )}
+
+            {reviews.total > 6 && (
+              <div className="mt-6 text-center">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = !showAllReviews;
+                    setShowAllReviews(next);
+                    loadReviews(next);
+                  }}
+                  className="rounded-full border border-black/20 bg-white px-6 py-2.5 text-sm font-bold hover:border-[#ff6b16] hover:text-[#ff6b16]"
+                >
+                  {showAllReviews ? 'Show less' : `Show all feedback (${reviews.total})`}
+                </button>
+              </div>
+            )}
+          </div>
+        </section>
 
         {/* FAQ */}
         <section id="faq" className="border-t border-black/8 bg-white py-16 sm:py-20">
@@ -1362,6 +1442,12 @@ export default function CustomerPortal({
         </section>
       </main>
       <LegalModal doc={legalDoc} settings={catalog.settings || {}} onClose={() => setLegalDoc(null)} />
+      <FeedbackModal
+        open={showFeedbackModal}
+        onClose={() => setShowFeedbackModal(false)}
+        onSubmitted={() => loadReviews()}
+        onNotify={onNotify}
+      />
 
       {/* FOOTER */}
       <footer className="bg-[#151614] px-5 pb-28 pt-10 text-white md:py-10">
