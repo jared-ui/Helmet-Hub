@@ -97,6 +97,7 @@ function getDB(): PDO {
         $pdo->exec("PRAGMA foreign_keys = ON;");
         if ($needsInit) {
             initSqliteSchema($pdo);
+            seedDemoFeedback($pdo);
         }
         ensureUserProfileColumns($pdo);
         return $pdo;
@@ -534,6 +535,47 @@ function initSqliteSchema(PDO $pdo): void {
         INSERT INTO notifications (user_id, booking_id, title, message, is_read, created_at) VALUES
           (6, 3, 'Rental Overdue (HH-1040)', 'Your helmet rental is past the 15-minute grace period. Late fees of PHP 50/hr per helmet apply.', 0, '{$due2}');
     ");
+}
+
+/**
+ * Demo data: finished rentals with customer ratings, so the homepage "What riders say"
+ * section and the Reports ratings have something to show. Runs on a fresh database and
+ * on "Reset Demo Data". Skipped when the database already has ratings.
+ */
+function seedDemoFeedback(PDO $pdo): void {
+    if ((int)$pdo->query("SELECT COUNT(*) FROM feedback")->fetchColumn() > 0) return;
+    $rates = [1 => 50, 2 => 40, 3 => 30];
+    $deposits = [1 => 500, 2 => 300, 3 => 200];
+    // [customer_id, days ago, helmet type, size, hours, stars, comment, cash deposit?]
+    $demo = [
+        [5, 12, 1, 'L', 3, 5, 'Helmet was super clean and fit perfectly. Pick-up took less than 5 minutes with the QR code.', true],
+        [6, 9, 2, 'M', 2, 5, 'Booked online in 2 minutes and paid with GCash. Very convenient!', false],
+        [7, 7, 3, 'M', 4, 4, 'Good price and friendly staff. Wish they had more colors for open-face.', true],
+        [8, 5, 1, 'S', 2, 5, 'First time renting a helmet. Staff explained the late fee clearly and the deposit was returned right away.', true],
+        [7, 3, 2, 'L', 5, 4, 'Smooth booking on the website. Visor had a tiny scratch but staff noted it at pick-up so no charge.', false],
+        [6, 1, 1, 'M', 1, 5, 'Fast and easy. The helmet smelled fresh, you can tell they sanitize every one.', true],
+    ];
+    $insB = $pdo->prepare("INSERT INTO bookings (booking_no, customer_id, pickup_at, hours, due_at, picked_up_at, returned_at, status,
+        rental_total, extras_total, fees_total, payment_method, payment_status, deposit_type, deposit_total, id_type, id_last4,
+        deposit_status, deposit_refund, handled_by) VALUES (?, ?, ?, ?, ?, ?, ?, 'completed', ?, ?, 0, ?, 'paid', ?, ?, ?, ?, ?, ?, 2)");
+    $insH = $pdo->prepare("INSERT INTO booking_helmets (booking_id, helmet_type_id, size, hourly_rate, hours, line_total, deposit_amount)
+        VALUES (?, ?, ?, ?, ?, ?, ?)");
+    $insF = $pdo->prepare("INSERT INTO feedback (booking_id, customer_id, rating, comment, created_at) VALUES (?, ?, ?, ?, ?)");
+    foreach ($demo as $i => [$cid, $daysAgo, $type, $size, $hours, $stars, $comment, $cash]) {
+        $pickTs = strtotime("-{$daysAgo} days 10:00");
+        $pick = date('Y-m-d H:i:s', $pickTs);
+        $due = date('Y-m-d H:i:s', $pickTs + $hours * 3600);
+        $back = date('Y-m-d H:i:s', $pickTs + $hours * 3600 - 600);   // returned 10 minutes early
+        $rental = $rates[$type] * $hours;
+        $dep = $cash ? $deposits[$type] : 0;
+        $insB->execute(['TMP-' . $i . '-' . uniqid(), $cid, $pick, $hours, $due, $pick, $back, $rental, 0,
+            $cash ? 'cash' : 'gcash', $cash ? 'cash' : 'id', $dep, $cash ? null : 'PhilSys National ID', $cash ? null : '7310',
+            $cash ? 'settled' : 'id_returned', $cash ? $dep : null]);
+        $bid = (int)$pdo->lastInsertId();
+        $pdo->prepare("UPDATE bookings SET booking_no = ? WHERE id = ?")->execute(['HH-' . (1040 + $bid), $bid]);
+        $insH->execute([$bid, $type, $size, $rates[$type], $hours, $rental, $deposits[$type]]);
+        $insF->execute([$bid, $cid, $stars, $comment, date('Y-m-d H:i:s', $pickTs + $hours * 3600 + 1800)]);
+    }
 }
 
 function jsonResponse($data, int $status = 200): void {

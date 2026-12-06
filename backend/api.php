@@ -1615,6 +1615,8 @@ try {
                 $schemaFile = dirname(__DIR__) . '/database/helmet_rental_schema.sql';
                 if (file_exists($schemaFile)) {
                     $pdo->exec(file_get_contents($schemaFile));
+                    $pdo = getDB();
+                    seedDemoFeedback($pdo);
                 }
             } else {
                 $sqlitePath = __DIR__ . '/storage/helmet_rental.sqlite';
