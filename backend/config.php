@@ -1,0 +1,678 @@
+<?php
+// =====================================================================
+// Database & Fallback SQLite Adapter for HelmetHub (PHP 8 + MySQL/SQLite)
+// =====================================================================
+
+// CORS: only the React dev/preview servers may call this API (never "*" when cookies are used)
+$allowedOrigins = ['http://localhost:5173', 'http://127.0.0.1:5173', 'http://localhost:4173'];
+$origin = $_SERVER['HTTP_ORIGIN'] ?? '';
+if (in_array($origin, $allowedOrigins, true)) {
+    header("Access-Control-Allow-Origin: {$origin}");
+    header("Access-Control-Allow-Credentials: true");
+    header("Vary: Origin");
+}
+header("Access-Control-Allow-Methods: GET, POST, OPTIONS");
+header("Access-Control-Allow-Headers: Content-Type");
+header("Content-Type: application/json; charset=UTF-8");
+
+// Server-side login session (the browser only holds an HttpOnly cookie, never the role)
+session_name('HELMETHUBSESSID');
+session_set_cookie_params([
+    'lifetime' => 0,
+    'path'     => '/',
+    'httponly' => true,
+    'samesite' => 'Lax',
+]);
+session_start();
+
+if (($_SERVER['REQUEST_METHOD'] ?? '') === 'OPTIONS') {
+    http_response_code(200);
+    exit;
+}
+
+date_default_timezone_set('Asia/Manila');
+
+function getDB(): PDO {
+    static $pdo = null;
+    if ($pdo !== null) {
+        return $pdo;
+    }
+
+    $host = getenv('DB_HOST') ?: '127.0.0.1';
+    $port = getenv('DB_PORT') ?: '3306';
+    $dbname = getenv('DB_NAME') ?: 'helmet_rental';
+    $user = getenv('DB_USER') ?: 'root';
+    $pass = getenv('DB_PASS') ?: '';
+
+    try {
+        // Attempt MySQL connection (and auto-create database if MySQL is running)
+        $dsnRoot = "mysql:host={$host};port={$port};charset=utf8mb4";
+        $rootPdo = new PDO($dsnRoot, $user, $pass, [
+            PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+            PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+            PDO::ATTR_TIMEOUT => 2,
+        ]);
+
+        // Check if helmet_rental database exists
+        $stmt = $rootPdo->query("SHOW DATABASES LIKE '{$dbname}'");
+        if (!$stmt->fetch()) {
+            $schemaFile = dirname(__DIR__) . '/database/helmet_rental_schema.sql';
+            if (file_exists($schemaFile)) {
+                $sql = file_get_contents($schemaFile);
+                $rootPdo->exec($sql);
+            }
+        }
+
+        $pdo = new PDO("mysql:host={$host};port={$port};dbname={$dbname};charset=utf8mb4", $user, $pass, [
+            PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+            PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+        ]);
+        ensureUserProfileColumns($pdo);
+        return $pdo;
+    } catch (Throwable $e) {
+        // Fallback to local SQLite if MySQL service isn't started yet so the app always works
+        $sqlitePath = __DIR__ . '/storage/helmet_rental.sqlite';
+        if (!is_dir(__DIR__ . '/storage')) {
+            mkdir(__DIR__ . '/storage', 0777, true);
+        }
+        $needsInit = !file_exists($sqlitePath) || filesize($sqlitePath) === 0;
+        $pdo = new PDO("sqlite:" . $sqlitePath, null, null, [
+            PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+            PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+        ]);
+        $pdo->exec("PRAGMA foreign_keys = ON;");
+        if ($needsInit) {
+            initSqliteSchema($pdo);
+        }
+        ensureUserProfileColumns($pdo);
+        return $pdo;
+    }
+}
+
+/**
+ * Ensure split name and gender columns exist on the users table for existing databases.
+ */
+function ensureUserProfileColumns(PDO $pdo): void {
+    $driver = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
+    $columns = [
+        'last_name' => $driver === 'sqlite' ? 'TEXT NULL' : 'VARCHAR(60) NULL',
+        'first_name' => $driver === 'sqlite' ? 'TEXT NULL' : 'VARCHAR(60) NULL',
+        'middle_initial' => $driver === 'sqlite' ? 'TEXT NULL' : 'VARCHAR(10) NULL',
+        'suffix' => $driver === 'sqlite' ? 'TEXT NULL' : 'VARCHAR(20) NULL',
+        'gender' => $driver === 'sqlite' ? 'TEXT NULL' : 'VARCHAR(30) NULL',
+    ];
+
+    if ($driver === 'sqlite') {
+        $existing = [];
+        foreach ($pdo->query("PRAGMA table_info(users)")->fetchAll() as $col) {
+            $existing[$col['name']] = true;
+        }
+        foreach ($columns as $name => $def) {
+            if (!isset($existing[$name])) {
+                $pdo->exec("ALTER TABLE users ADD COLUMN {$name} {$def}");
+            }
+        }
+        return;
+    }
+
+    $existing = [];
+    foreach ($pdo->query("SHOW COLUMNS FROM users")->fetchAll() as $col) {
+        $existing[$col['Field']] = true;
+    }
+    foreach ($columns as $name => $def) {
+        if (!isset($existing[$name])) {
+            $pdo->exec("ALTER TABLE users ADD COLUMN {$name} {$def}");
+        }
+    }
+}
+
+function initSqliteSchema(PDO $pdo): void {
+    $now = date('Y-m-d H:i:s');
+    $pickup1 = date('Y-m-d H:i:s', strtotime('+1 hour'));
+    $due1 = date('Y-m-d H:i:s', strtotime('+4 hours'));
+    $pickup2 = date('Y-m-d H:i:s', strtotime('-4 hours'));
+    $due2 = date('Y-m-d H:i:s', strtotime('-1 hour')); // Overdue sample
+    $pickup3 = date('Y-m-d H:i:s', strtotime('-1 hour'));
+    $due3 = date('Y-m-d H:i:s', strtotime('+2 hours')); // Active sample
+
+    $pdo->exec("
+        CREATE TABLE users (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          full_name TEXT NOT NULL,
+          last_name TEXT NULL,
+          first_name TEXT NULL,
+          middle_initial TEXT NULL,
+          suffix TEXT NULL,
+          gender TEXT NULL,
+          email TEXT NOT NULL UNIQUE,
+          phone TEXT NOT NULL UNIQUE,
+          password_hash TEXT NOT NULL,
+          role TEXT NOT NULL DEFAULT 'customer',
+          privacy_consent_at TEXT NULL,
+          is_active INTEGER NOT NULL DEFAULT 1,
+          created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+
+        CREATE TABLE helmet_types (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          name TEXT NOT NULL UNIQUE,
+          hourly_rate REAL NOT NULL,
+          deposit_amount REAL NOT NULL,
+          lost_fee REAL NOT NULL,
+          has_visor INTEGER NOT NULL DEFAULT 1,
+          photo TEXT NULL
+        );
+
+        CREATE TABLE helmet_units (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          code TEXT NOT NULL UNIQUE,
+          helmet_type_id INTEGER NOT NULL,
+          brand TEXT NULL,
+          size TEXT NOT NULL,
+          color TEXT NULL,
+          photo TEXT NULL,
+          status TEXT NOT NULL DEFAULT 'available',
+          notes TEXT NULL,
+          created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          FOREIGN KEY (helmet_type_id) REFERENCES helmet_types(id)
+        );
+
+        CREATE TABLE extras (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          name TEXT NOT NULL UNIQUE,
+          price REAL NOT NULL DEFAULT 50.00,
+          lost_damage_fee REAL NOT NULL DEFAULT 100.00,
+          is_returnable INTEGER NOT NULL DEFAULT 1,
+          stock_qty INTEGER NOT NULL DEFAULT 0,
+          is_active INTEGER NOT NULL DEFAULT 1
+        );
+
+        CREATE TABLE damage_types (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          code TEXT NOT NULL UNIQUE,
+          name TEXT NOT NULL,
+          fee REAL NOT NULL
+        );
+
+        CREATE TABLE bookings (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          booking_no TEXT NOT NULL UNIQUE,
+          customer_id INTEGER NOT NULL,
+          pickup_at TEXT NOT NULL,
+          hours INTEGER NOT NULL,
+          due_at TEXT NOT NULL,
+          picked_up_at TEXT NULL,
+          returned_at TEXT NULL,
+          status TEXT NOT NULL DEFAULT 'pending',
+          rental_total REAL NOT NULL DEFAULT 0.00,
+          extras_total REAL NOT NULL DEFAULT 0.00,
+          fees_total REAL NOT NULL DEFAULT 0.00,
+          payment_method TEXT NOT NULL,
+          payment_status TEXT NOT NULL DEFAULT 'unpaid',
+          deposit_type TEXT NOT NULL,
+          deposit_total REAL NOT NULL DEFAULT 0.00,
+          id_type TEXT NULL,
+          id_last4 TEXT NULL,
+          deposit_status TEXT NOT NULL DEFAULT 'pending',
+          deposit_refund REAL NULL,
+          cancel_reason TEXT NULL,
+          notes TEXT NULL,
+          handled_by INTEGER NULL,
+          created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          FOREIGN KEY (customer_id) REFERENCES users(id),
+          FOREIGN KEY (handled_by) REFERENCES users(id)
+        );
+
+        CREATE TABLE booking_helmets (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          booking_id INTEGER NOT NULL,
+          helmet_type_id INTEGER NOT NULL,
+          size TEXT NOT NULL,
+          helmet_unit_id INTEGER NULL,
+          hourly_rate REAL NOT NULL,
+          hours INTEGER NOT NULL,
+          line_total REAL NOT NULL,
+          deposit_amount REAL NOT NULL,
+          FOREIGN KEY (booking_id) REFERENCES bookings(id) ON DELETE CASCADE,
+          FOREIGN KEY (helmet_type_id) REFERENCES helmet_types(id),
+          FOREIGN KEY (helmet_unit_id) REFERENCES helmet_units(id)
+        );
+
+        CREATE TABLE booking_extras (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          booking_id INTEGER NOT NULL,
+          extra_id INTEGER NOT NULL,
+          qty INTEGER NOT NULL,
+          unit_price REAL NOT NULL,
+          line_total REAL NOT NULL,
+          returned_qty INTEGER NOT NULL DEFAULT 0,
+          FOREIGN KEY (booking_id) REFERENCES bookings(id) ON DELETE CASCADE,
+          FOREIGN KEY (extra_id) REFERENCES extras(id)
+        );
+
+        CREATE TABLE inspections (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          booking_helmet_id INTEGER NOT NULL,
+          stage TEXT NOT NULL,
+          result TEXT NOT NULL DEFAULT 'ok',
+          notes TEXT NULL,
+          photo TEXT NULL,
+          inspected_by INTEGER NOT NULL,
+          inspected_at TEXT NOT NULL,
+          FOREIGN KEY (booking_helmet_id) REFERENCES booking_helmets(id) ON DELETE CASCADE,
+          FOREIGN KEY (inspected_by) REFERENCES users(id)
+        );
+
+        CREATE TABLE charges (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          booking_id INTEGER NOT NULL,
+          booking_helmet_id INTEGER NULL,
+          booking_extra_id INTEGER NULL,
+          charge_type TEXT NOT NULL,
+          damage_type_id INTEGER NULL,
+          qty INTEGER NOT NULL DEFAULT 1,
+          amount REAL NOT NULL,
+          note TEXT NULL,
+          created_by INTEGER NOT NULL,
+          created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          FOREIGN KEY (booking_id) REFERENCES bookings(id) ON DELETE CASCADE,
+          FOREIGN KEY (booking_helmet_id) REFERENCES booking_helmets(id),
+          FOREIGN KEY (booking_extra_id) REFERENCES booking_extras(id),
+          FOREIGN KEY (damage_type_id) REFERENCES damage_types(id),
+          FOREIGN KEY (created_by) REFERENCES users(id)
+        );
+
+        CREATE TABLE payments (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          booking_id INTEGER NOT NULL,
+          purpose TEXT NOT NULL,
+          method TEXT NOT NULL,
+          amount REAL NOT NULL,
+          reference_no TEXT NULL,
+          screenshot TEXT NULL,
+          status TEXT NOT NULL DEFAULT 'confirmed',
+          handled_by INTEGER NULL,
+          created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          FOREIGN KEY (booking_id) REFERENCES bookings(id) ON DELETE CASCADE,
+          FOREIGN KEY (handled_by) REFERENCES users(id)
+        );
+
+        CREATE TABLE booking_status_history (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          booking_id INTEGER NOT NULL,
+          status TEXT NOT NULL,
+          note TEXT NULL,
+          changed_by INTEGER NULL,
+          created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          FOREIGN KEY (booking_id) REFERENCES bookings(id) ON DELETE CASCADE,
+          FOREIGN KEY (changed_by) REFERENCES users(id)
+        );
+
+        CREATE TABLE notifications (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          user_id INTEGER NOT NULL,
+          booking_id INTEGER NULL,
+          title TEXT NOT NULL,
+          message TEXT NOT NULL,
+          is_read INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          FOREIGN KEY (user_id) REFERENCES users(id),
+          FOREIGN KEY (booking_id) REFERENCES bookings(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE feedback (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          booking_id INTEGER NOT NULL UNIQUE,
+          customer_id INTEGER NOT NULL,
+          rating INTEGER NOT NULL,
+          comment TEXT NULL,
+          created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          FOREIGN KEY (booking_id) REFERENCES bookings(id) ON DELETE CASCADE,
+          FOREIGN KEY (customer_id) REFERENCES users(id)
+        );
+
+        CREATE TABLE settings (
+          setting_key TEXT PRIMARY KEY,
+          setting_value TEXT NOT NULL
+        );
+    ");
+
+    $hashAdmin = password_hash('admin123', PASSWORD_DEFAULT);
+    $hashStaff = password_hash('staff123', PASSWORD_DEFAULT);
+    $hashCust  = password_hash('password123', PASSWORD_DEFAULT);
+
+    $pdo->exec("
+        INSERT INTO helmet_types (id, name, hourly_rate, deposit_amount, lost_fee, has_visor) VALUES
+          (1, 'Full-face',  50.00, 1000.00, 1000.00, 1),
+          (2, 'Half-face',  40.00,  500.00,  500.00, 1),
+          (3, 'Open-face',  30.00,  250.00,  250.00, 1);
+
+        INSERT INTO damage_types (id, code, name, fee) VALUES
+          (1, 'scratch',      'Scratch',      50.00),
+          (2, 'broken_visor', 'Broken visor', 200.00);
+
+        INSERT INTO extras (id, name, price, lost_damage_fee, is_returnable, stock_qty, is_active) VALUES
+          (1, 'Balaclava',    10.00, 100.00, 0, 50, 1),
+          (2, 'Hairnet',      10.00, 100.00, 0, 100, 1),
+          (3, 'Liner',        10.00, 100.00, 1, 20, 1),
+          (4, 'Raincoat',     10.00, 100.00, 1, 15, 1),
+          (5, 'Phone holder', 10.00, 100.00, 1, 10, 1),
+          (6, 'Gloves',       10.00, 100.00, 1, 20, 1);
+
+        INSERT INTO settings (setting_key, setting_value) VALUES
+          ('late_fee_per_hour', '50'),
+          ('grace_minutes',     '15'),
+          ('min_hours',         '1'),
+          ('no_show_minutes',   '30'),
+          ('open_time',         '07:00'),
+          ('close_time',        '21:00'),
+          ('gcash_number',      '09170000000');
+
+        INSERT INTO helmet_units (id, code, helmet_type_id, brand, size, color, status) VALUES
+          (1,  'FF-S-01',  1, 'LS2',    'S',  'Matte Black',  'available'),
+          (2,  'FF-M-01',  1, 'LS2',    'M',  'Black',        'available'),
+          (3,  'FF-M-02',  1, 'HJC',    'M',  'Carbon Gray',  'available'),
+          (4,  'FF-M-03',  1, 'EVO',    'M',  'Safety Orange','available'),
+          (5,  'FF-L-01',  1, 'HJC',    'L',  'Black',        'rented'),
+          (6,  'FF-L-02',  1, 'LS2',    'L',  'Pearl White',  'available'),
+          (7,  'FF-XL-01', 1, 'Spyder', 'XL', 'Racing Red',   'available'),
+          (8,  'HF-S-01',  2, 'Zebra',  'S',  'White',        'available'),
+          (9,  'HF-M-01',  2, 'EVO',    'M',  'Black',        'rented'),
+          (10, 'HF-L-01',  2, 'Spyder', 'L',  'Nardo Gray',   'available'),
+          (11, 'HF-L-02',  2, 'HJC',    'L',  'Cobalt Blue',  'available'),
+          (12, 'HF-XL-01', 2, 'LS2',    'XL', 'Matte Black',  'sanitizing'),
+          (13, 'OF-S-01',  3, 'Zebra',  'S',  'Cream White',  'available'),
+          (14, 'OF-M-01',  3, 'Zebra',  'M',  'Matte Black',  'available'),
+          (15, 'OF-L-01',  3, 'EVO',    'L',  'Vintage Brown','available'),
+          (16, 'OF-XL-01', 3, 'Spyder', 'XL', 'Black',        'available');
+    ");
+
+    // Stock: top every type + size up to 100 helmets (1,200 units), e.g. FF-M-04 ... FF-M-100
+    $stmtUnit = $pdo->prepare("INSERT INTO helmet_units (code, helmet_type_id, brand, size, color, status) VALUES (?, ?, ?, ?, ?, 'available')");
+    $brands = ['LS2', 'HJC', 'EVO', 'Spyder', 'Zebra'];
+    $colors = ['Black', 'Matte Black', 'White', 'Carbon Gray', 'Racing Red', 'Cobalt Blue', 'Nardo Gray', 'Safety Orange'];
+    foreach ([1 => 'FF', 2 => 'HF', 3 => 'OF'] as $typeId => $prefix) {
+        foreach (['S', 'M', 'L', 'XL'] as $size) {
+            $cnt = $pdo->prepare("SELECT COUNT(*) FROM helmet_units WHERE helmet_type_id = ? AND size = ?");
+            $cnt->execute([$typeId, $size]);
+            for ($i = (int)$cnt->fetchColumn() + 1; $i <= 100; $i++) {
+                $stmtUnit->execute([sprintf('%s-%s-%02d', $prefix, $size, $i), $typeId, $brands[$i % 5], $size, $colors[$i % 8]]);
+            }
+        }
+    }
+
+    $stmtUser = $pdo->prepare("INSERT INTO users (id, full_name, email, phone, password_hash, role, privacy_consent_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
+    $users = [
+        [1, 'Jasmir Saddalani', 'admin@gmail.com',      '09171111111', $hashAdmin, 'admin',    $now, $now],
+        [2, 'Marco Reyes',      'staff@gmail.com',      '09172222222', $hashStaff, 'staff',    $now, $now],
+        [3, 'Elena Santos',     'elena@helmethub.test', '09173333333', $hashStaff, 'staff',    $now, $now],
+        [4, 'Rosa Dela Cruz',   'rosa@gmail.com',       '09175555555', $hashCust,  'customer', $now, $now],
+        [5, 'Carlo Mendoza',    'carlo@example.test',   '09176666666', $hashCust,  'customer', $now, $now],
+        [6, 'Angela Bautista',  'angela@example.test',  '09177777777', $hashCust,  'customer', $now, $now],
+        [7, 'Miguel Villanueva','miguel@example.test',  '09178888888', $hashCust,  'customer', $now, $now],
+        [8, 'Patricia Gomez',   'patricia@example.test','09179999999', $hashCust,  'customer', $now, $now],
+    ];
+    foreach ($users as $u) {
+        $stmtUser->execute($u);
+    }
+
+    // Seed Booking 1: HH-1042 (Rosa Dela Cruz - Worked example in PDF: Full-face M + Half-face L, 3 hrs, Balaclava + Gloves = PHP 775, ready for Pick-up)
+    $pdo->exec("
+        INSERT INTO bookings (
+          id, booking_no, customer_id, pickup_at, hours, due_at, status,
+          rental_total, extras_total, fees_total, payment_method, payment_status,
+          deposit_type, deposit_total, deposit_status, handled_by, created_at
+        ) VALUES (
+          1, 'HH-1042', 4, '{$pickup1}', 3, '{$due1}', 'confirmed',
+          675.00, 100.00, 0.00, 'gcash', 'paid',
+          'cash', 1500.00, 'pending', 2, '{$now}'
+        );
+
+        INSERT INTO booking_helmets (id, booking_id, helmet_type_id, size, hourly_rate, hours, line_total, deposit_amount) VALUES
+          (1, 1, 1, 'M', 150.00, 3, 450.00, 1000.00),
+          (2, 1, 2, 'L',  75.00, 3, 225.00,  500.00);
+
+        INSERT INTO booking_extras (id, booking_id, extra_id, qty, unit_price, line_total, returned_qty) VALUES
+          (1, 1, 1, 1, 50.00, 50.00, 0),
+          (2, 1, 6, 1, 50.00, 50.00, 0);
+
+        INSERT INTO payments (booking_id, purpose, method, amount, reference_no, status, handled_by, created_at) VALUES
+          (1, 'rental', 'gcash', 775.00, 'GC-908172635', 'confirmed', 2, '{$now}');
+
+        INSERT INTO booking_status_history (booking_id, status, note, changed_by, created_at) VALUES
+          (1, 'pending', 'Booking created by Rosa Dela Cruz (GCash ref: GC-908172635)', 4, '{$now}'),
+          (1, 'confirmed', 'GCash payment verified by Marco Reyes', 2, '{$now}');
+
+        INSERT INTO notifications (user_id, booking_id, title, message, is_read, created_at) VALUES
+          (4, 1, 'Booking Confirmed (HH-1042)', 'Your GCash payment of PHP 775.00 has been verified. Show your QR code at the shop for pick-up.', 0, '{$now}');
+    ");
+
+    // Seed Booking 2: HH-1041 (Carlo Mendoza - Active rental currently out)
+    $pdo->exec("
+        INSERT INTO bookings (
+          id, booking_no, customer_id, pickup_at, hours, due_at, picked_up_at, status,
+          rental_total, extras_total, fees_total, payment_method, payment_status,
+          deposit_type, deposit_total, id_type, id_last4, deposit_status, handled_by, created_at
+        ) VALUES (
+          2, 'HH-1041', 5, '{$pickup3}', 3, '{$due3}', '{$pickup3}', 'active',
+          450.00, 50.00, 0.00, 'cash', 'paid',
+          'id', 0.00, 'PhilSys National ID', '4829', 'held', 2, '{$pickup3}'
+        );
+
+        INSERT INTO booking_helmets (id, booking_id, helmet_type_id, size, helmet_unit_id, hourly_rate, hours, line_total, deposit_amount) VALUES
+          (3, 2, 1, 'L', 5, 150.00, 3, 450.00, 1000.00);
+
+        INSERT INTO booking_extras (id, booking_id, extra_id, qty, unit_price, line_total, returned_qty) VALUES
+          (3, 2, 5, 1, 50.00, 50.00, 0);
+
+        INSERT INTO inspections (booking_helmet_id, stage, result, notes, inspected_by, inspected_at) VALUES
+          (3, 'pickup', 'ok', 'Clean visor and shell', 2, '{$pickup3}');
+
+        INSERT INTO payments (booking_id, purpose, method, amount, status, handled_by, created_at) VALUES
+          (2, 'rental', 'cash', 500.00, 'confirmed', 2, '{$pickup3}');
+
+        INSERT INTO booking_status_history (booking_id, status, note, changed_by, created_at) VALUES
+          (2, 'pending', 'Booking created by Carlo Mendoza', 5, '{$pickup3}'),
+          (2, 'confirmed', 'Confirmed by staff', 2, '{$pickup3}'),
+          (2, 'active', 'Picked up helmet FF-L-01; PhilSys National ID (4829) held', 2, '{$pickup3}');
+    ");
+
+    // Seed Booking 3: HH-1040 (Angela Bautista - Overdue rental for testing return & late fee calculator)
+    $pdo->exec("
+        INSERT INTO bookings (
+          id, booking_no, customer_id, pickup_at, hours, due_at, picked_up_at, status,
+          rental_total, extras_total, fees_total, payment_method, payment_status,
+          deposit_type, deposit_total, deposit_status, handled_by, created_at
+        ) VALUES (
+          3, 'HH-1040', 6, '{$pickup2}', 3, '{$due2}', '{$pickup2}', 'overdue',
+          225.00, 50.00, 0.00, 'gcash', 'paid',
+          'cash', 500.00, 'held', 2, '{$pickup2}'
+        );
+
+        INSERT INTO booking_helmets (id, booking_id, helmet_type_id, size, helmet_unit_id, hourly_rate, hours, line_total, deposit_amount) VALUES
+          (4, 3, 2, 'M', 9, 75.00, 3, 225.00, 500.00);
+
+        INSERT INTO booking_extras (id, booking_id, extra_id, qty, unit_price, line_total, returned_qty) VALUES
+          (4, 3, 4, 1, 50.00, 50.00, 0);
+
+        INSERT INTO inspections (booking_helmet_id, stage, result, notes, inspected_by, inspected_at) VALUES
+          (4, 'pickup', 'ok', 'No damage at check-out', 2, '{$pickup2}');
+
+        INSERT INTO payments (booking_id, purpose, method, amount, reference_no, status, handled_by, created_at) VALUES
+          (3, 'rental', 'gcash', 275.00, 'GC-11223344', 'confirmed', 2, '{$pickup2}'),
+          (3, 'deposit_in', 'cash', 500.00, NULL, 'confirmed', 2, '{$pickup2}');
+
+        INSERT INTO booking_status_history (booking_id, status, note, changed_by, created_at) VALUES
+          (3, 'pending', 'Booking created by Angela Bautista', 6, '{$pickup2}'),
+          (3, 'confirmed', 'GCash verified', 2, '{$pickup2}'),
+          (3, 'active', 'Picked up helmet HF-M-01; Cash deposit PHP 500 received', 2, '{$pickup2}'),
+          (3, 'overdue', 'Automatically marked Overdue past 15-min grace period', NULL, '{$due2}');
+
+        INSERT INTO notifications (user_id, booking_id, title, message, is_read, created_at) VALUES
+          (6, 3, 'Rental Overdue (HH-1040)', 'Your helmet rental is past the 15-minute grace period. Late fees of PHP 50/hr per helmet apply.', 0, '{$due2}');
+    ");
+}
+
+function jsonResponse($data, int $status = 200): void {
+    http_response_code($status);
+    echo json_encode($data);
+    exit;
+}
+
+// ---------------------------------------------------------------------
+// AUTH HELPERS: the logged-in user always comes from $_SESSION, never
+// from a header or the request body, so it cannot be faked.
+// ---------------------------------------------------------------------
+function currentUser(PDO $pdo): ?array {
+    static $cached = false;
+    if ($cached !== false) return $cached;
+    $cached = null;
+    $uid = (int)($_SESSION['user_id'] ?? 0);
+    if ($uid > 0) {
+        $stmt = $pdo->prepare("SELECT id, full_name, last_name, first_name, middle_initial, suffix, gender, email, phone, role, privacy_consent_at, is_active, created_at FROM users WHERE id = ? AND is_active = 1");
+        $stmt->execute([$uid]);
+        $cached = $stmt->fetch() ?: null;
+        if (!$cached) {
+            $_SESSION = [];   // account deleted or deactivated -> drop the session
+        }
+    }
+    return $cached;
+}
+
+function requireLogin(PDO $pdo): array {
+    $u = currentUser($pdo);
+    if (!$u) jsonResponse(['error' => 'Please sign in first.'], 401);
+    return $u;
+}
+
+function requireRole(PDO $pdo, array $roles): array {
+    $u = requireLogin($pdo);
+    if (!in_array($u['role'], $roles, true)) {
+        jsonResponse(['error' => 'You do not have permission to do this.'], 403);
+    }
+    return $u;
+}
+
+function isStaffOrAdmin(array $u): bool {
+    return $u['role'] === 'staff' || $u['role'] === 'admin';
+}
+
+function getJsonBody(): array {
+    $raw = file_get_contents('php://input');
+    if (!$raw) return [];
+    $decoded = json_decode($raw, true);
+    return is_array($decoded) ? $decoded : [];
+}
+
+function getSettings(PDO $pdo): array {
+    $rows = $pdo->query("SELECT setting_key, setting_value FROM settings")->fetchAll();
+    $settings = [
+        'late_fee_per_hour' => '50',
+        'grace_minutes' => '15',
+        'min_hours' => '1',
+        'no_show_minutes' => '30',
+        'open_time' => '07:00',
+        'close_time' => '21:00',
+        'gcash_number' => '09170000000'
+    ];
+    foreach ($rows as $r) {
+        $settings[$r['setting_key']] = $r['setting_value'];
+    }
+    return $settings;
+}
+
+// ---------------------------------------------------------------------
+// Per-helmet duration: every helmet in a booking can have its own hours
+// (e.g. rider 2 hrs, friend 1 hr). bookings.hours / due_at = the LONGEST helmet,
+// so a helmet with fewer hours is due (booking hours - its hours) earlier.
+// ---------------------------------------------------------------------
+function helmetDueTs(array $booking, array $bh): int {
+    $diffHours = max(0, (int)$booking['hours'] - (int)$bh['hours']);
+    return strtotime($booking['due_at']) - $diffHours * 3600;
+}
+
+// Late fee is counted per helmet from ITS OWN due time (15-min grace, then every started hour)
+function lateBreakdown(array $booking, int $refTs, int $graceMins): array {
+    $lines = [];
+    $totalLateHours = 0;
+    $maxMinsLate = 0;
+    foreach ($booking['helmets'] as $bh) {
+        $dueTs = helmetDueTs($booking, $bh);
+        $mins = max(0, (int)floor(($refTs - $dueTs) / 60));
+        $lateHrs = ($mins <= $graceMins) ? 0 : (int)ceil($mins / 60);
+        $totalLateHours += $lateHrs;
+        $maxMinsLate = max($maxMinsLate, $mins);
+        $lines[] = [
+            'booking_helmet_id' => (int)$bh['id'],
+            'due_at' => date('Y-m-d H:i:s', $dueTs),
+            'minutes_late' => $mins,
+            'late_hours' => $lateHrs,
+        ];
+    }
+    return ['lines' => $lines, 'total_late_hours' => $totalLateHours, 'max_minutes_late' => $maxMinsLate];
+}
+
+function syncOverdueBookings(PDO $pdo): void {
+    $settings = getSettings($pdo);
+    $grace = (int)($settings['grace_minutes'] ?? 15);
+
+    // A rental is overdue as soon as ANY of its helmets is past its own due time + grace
+    // (the shortest helmet is due first: booking due_at minus (hours - shortest hours)).
+    $stmt = $pdo->query("
+        SELECT b.id, b.booking_no, b.customer_id, b.due_at, b.hours, MIN(bh.hours) AS min_hours
+        FROM bookings b JOIN booking_helmets bh ON bh.booking_id = b.id
+        WHERE b.status = 'active'
+        GROUP BY b.id, b.booking_no, b.customer_id, b.due_at, b.hours
+    ");
+    $overdueList = array_filter($stmt->fetchAll(), function ($b) use ($grace) {
+        $firstDueTs = strtotime($b['due_at']) - max(0, (int)$b['hours'] - (int)$b['min_hours']) * 3600;
+        return $firstDueTs < time() - $grace * 60;
+    });
+
+    foreach ($overdueList as $b) {
+        $now = date('Y-m-d H:i:s');
+        $upd = $pdo->prepare("UPDATE bookings SET status = 'overdue' WHERE id = ?");
+        $upd->execute([$b['id']]);
+
+        $hist = $pdo->prepare("INSERT INTO booking_status_history (booking_id, status, note, changed_by, created_at) VALUES (?, 'overdue', ?, NULL, ?)");
+        $hist->execute([$b['id'], "Automatically marked Overdue ({$grace} mins past due time)", $now]);
+
+        $notif = $pdo->prepare("INSERT INTO notifications (user_id, booking_id, title, message, is_read, created_at) VALUES (?, ?, ?, ?, 0, ?)");
+        $notif->execute([
+            $b['customer_id'],
+            $b['id'],
+            "Rental Overdue ({$b['booking_no']})",
+            "Your rental {$b['booking_no']} is past the {$grace}-minute grace period. PHP {$settings['late_fee_per_hour']}/hr per helmet late fee applies.",
+            $now
+        ]);
+    }
+}
+
+function computeAvailableUnits(PDO $pdo, int $typeId, string $size, string $start, string $end, ?int $excludeBookingId = null): int {
+    // Active physical units count (only 'available' and 'rented' count as part of active fleet for time windows; PDF rule: "units in maintenance or sanitizing are not counted")
+    $stmtUnits = $pdo->prepare("
+        SELECT COUNT(*) FROM helmet_units
+        WHERE helmet_type_id = ? AND size = ?
+          AND status IN ('available', 'rented')
+    ");
+    $stmtUnits->execute([$typeId, $size]);
+    $totalActive = (int)$stmtUnits->fetchColumn();
+
+    $sqlOverlap = "
+        SELECT COUNT(*) FROM booking_helmets bh
+        JOIN bookings b ON b.id = bh.booking_id
+        WHERE bh.helmet_type_id = ? AND bh.size = ?
+          AND b.status IN ('pending', 'confirmed', 'active', 'overdue')
+          AND b.pickup_at < ? AND b.due_at > ?
+    ";
+    $params = [$typeId, $size, $end, $start];
+    if ($excludeBookingId !== null) {
+        $sqlOverlap .= " AND b.id != ?";
+        $params[] = $excludeBookingId;
+    }
+    $stmtOverlap = $pdo->prepare($sqlOverlap);
+    $stmtOverlap->execute($params);
+    $overlapping = (int)$stmtOverlap->fetchColumn();
+
+    return max(0, $totalActive - $overlapping);
+}

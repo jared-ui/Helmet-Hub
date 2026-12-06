@@ -1,0 +1,2213 @@
+import React, { useState, useEffect } from 'react';
+import {
+  LayoutDashboard, CalendarCheck, LogOut, LogIn, ShieldCheck, Package,
+  DollarSign, Users, Settings, BarChart3, Search, QrCode, CheckCircle2,
+  AlertTriangle, Printer, Sparkles, RefreshCw, Plus, Camera, Check, Lock, Eye
+} from 'lucide-react';
+import { apiRequest } from '../api';
+import { QRCodeSVG, StatusBadge, formatPHP, formatDateTime } from './QRCodeSVG';
+
+export default function StaffAdminPortal({ user, onNotify }) {
+  const [section, setSection] = useState('dashboard'); // 'dashboard'|'bookings'|'pickup'|'return'|'helmets'|'extras'|'pricing'|'staff'|'settings'|'reports'
+  const [bookings, setBookings] = useState([]);
+  const [units, setUnits] = useState([]);
+  const [catalog, setCatalog] = useState({ helmet_types: [], extras: [], damage_types: [], settings: {} });
+  const [statsData, setStatsData] = useState({ stats: {}, charges_breakdown: [], feedback: [] });
+  const [staffList, setStaffList] = useState([]);
+  const [searchCode, setSearchCode] = useState('');
+  const [statusFilter, setStatusFilter] = useState('');
+
+  // Selected booking for Pick-up or Return screen
+  const [selectedBooking, setSelectedBooking] = useState(null);
+
+  // Pick-up form state (5-step checklist from PDF page 11)
+  const [puDepositType, setPuDepositType] = useState('cash');
+  const [puIdType, setPuIdType] = useState('PhilSys National ID');
+  const [puIdLast4, setPuIdLast4] = useState('4829');
+  const [puAssignments, setPuAssignments] = useState({}); // { [booking_helmet_id]: { helmet_unit_id, notes } }
+  const [puExtrasChecked, setPuExtrasChecked] = useState(true);
+  const [scanningForHelmetId, setScanningForHelmetId] = useState(null);
+
+  // Return & Fee Calculator state (PDF page 11 Screen 7)
+  const [retMinutesOverride, setRetMinutesOverride] = useState(50); // Default 50 mins late to demonstrate PDF worked example!
+  const [retUseCustomLate, setRetUseCustomLate] = useState(false);
+  const [retHelmetConds, setRetHelmetConds] = useState({}); // { [booking_helmet_id]: 'ok'|'scratch'|'broken_visor'|'lost' }
+  const [retExtraLost, setRetExtraLost] = useState({}); // { [booking_extra_id]: qty }
+
+  // Inventory filters & New Unit modal
+  const [unitFilterType, setUnitFilterType] = useState('');
+  const [unitFilterSize, setUnitFilterSize] = useState('');
+  const [unitFilterStatus, setUnitFilterStatus] = useState('');
+  const [unitShowCount, setUnitShowCount] = useState(50); // 1,200 units in stock: render 50 rows at a time
+  const [newUnitCode, setNewUnitCode] = useState('');
+  const [newUnitType, setNewUnitType] = useState(1);
+  const [newUnitBrand, setNewUnitBrand] = useState('LS2');
+  const [newUnitSize, setNewUnitSize] = useState('M');
+  const [newUnitColor, setNewUnitColor] = useState('Matte Black');
+  const [printLabelUnit, setPrintLabelUnit] = useState(null);
+
+  // Admin forms
+  const [editHelmetTypes, setEditHelmetTypes] = useState([]);
+  const [editDamageTypes, setEditDamageTypes] = useState([]);
+  const [editSettings, setEditSettings] = useState({});
+  const [newStaff, setNewStaff] = useState({ full_name: '', email: '', phone: '', password: '' });
+
+  // Owner (admin) = view-only: sees every record but changes nothing.
+  // Staff = does all the work (bookings, pick-up, returns, helmets, prices, staff, settings).
+  const isOwner = user?.role === 'admin';
+  const canEdit = user?.role === 'staff';
+
+  const loadAll = async () => {
+    try {
+      const [bData, uData, cData, sData] = await Promise.all([
+        apiRequest('bookings', { params: { search: searchCode, status: statusFilter } }),
+        apiRequest('units'),
+        apiRequest('catalog'),
+        apiRequest('dashboard_stats'),
+      ]);
+      setBookings(bData.bookings || []);
+      setUnits(uData.units || []);
+      setCatalog(cData);
+      setEditHelmetTypes(cData.helmet_types || []);
+      setEditDamageTypes(cData.damage_types || []);
+      setEditSettings(cData.settings || {});
+      setStatsData(sData);
+
+      const stData = await apiRequest('staff_manage');
+      setStaffList(stData.staff || []);
+    } catch (err) {
+      console.error(err);
+    }
+  };
+
+  useEffect(() => {
+    loadAll();
+  }, [user, searchCode, statusFilter]);
+
+  // Select a booking and initialize Pick-up or Return form state
+  const openBookingForPickup = (b) => {
+    setSelectedBooking(b);
+    setPuDepositType(b.deposit_type || 'cash');
+    setPuIdType(b.id_type || 'PhilSys National ID');
+    setPuIdLast4(b.id_last4 || '4829');
+
+    // Auto-pair available units per requested helmet type & size
+    const usedUnitIds = new Set();
+    const initAssign = {};
+    (b.helmets || []).forEach((bh) => {
+      const candidate = units.find(
+        (u) =>
+          Number(u.helmet_type_id) === Number(bh.helmet_type_id) &&
+          u.size === bh.size &&
+          u.status === 'available' &&
+          !usedUnitIds.has(u.id)
+      );
+      if (candidate) usedUnitIds.add(candidate.id);
+      initAssign[bh.id] = {
+        helmet_unit_id: bh.helmet_unit_id || candidate?.id || '',
+        notes: 'No damage (clean visor & shell)',
+      };
+    });
+    setPuAssignments(initAssign);
+    setSection('pickup');
+  };
+
+  const openBookingForReturn = (b, presetWorkedExample = false) => {
+    setSelectedBooking(b);
+    const conds = {};
+    (b.helmets || []).forEach((bh, idx) => {
+      // If presetWorkedExample is clicked, set 2nd helmet (Half-face) to 'scratch' (PHP 50) + 50 mins late (PHP 100) = PHP 150 charges!
+      if (presetWorkedExample && idx === 1) {
+        conds[bh.id] = 'scratch';
+      } else {
+        conds[bh.id] = 'ok';
+      }
+    });
+    setRetHelmetConds(conds);
+    setRetExtraLost({});
+    if (presetWorkedExample) {
+      setRetUseCustomLate(true);
+      setRetMinutesOverride(50);
+    } else {
+      setRetUseCustomLate(false);
+      // minutes late measured from the booking's due time (= the longest helmet's due time)
+      const longest = (b.helmets || []).find((h) => Number(h.hours) === Number(b.hours));
+      setRetMinutesOverride(longest?.minutes_late ?? b.computed?.minutes_late ?? 0);
+    }
+    setSection('return');
+  };
+
+  // Scan / Quick Search handler
+  const handleQuickLookup = async (e) => {
+    e.preventDefault();
+    if (!searchCode.trim()) return;
+    try {
+      const res = await apiRequest('booking', { params: { code: searchCode.trim() } });
+      const b = res.booking;
+      if (isOwner) {
+        // Owner only looks: show the booking in the list instead of opening Pick-up / Return
+        setSelectedBooking(b);
+        setSection('bookings');
+      } else if (['pending', 'confirmed'].includes(b.status)) {
+        openBookingForPickup(b);
+      } else if (['active', 'overdue'].includes(b.status)) {
+        openBookingForReturn(b);
+      } else {
+        setSelectedBooking(b);
+        setSection('bookings');
+      }
+      onNotify(`Loaded booking ${b.booking_no} (${b.customer_name})`, 'success');
+    } catch (err) {
+      onNotify(err.message, 'error');
+    }
+  };
+
+  // Confirm / Verify GCash
+  const handleConfirmBooking = async (b) => {
+    try {
+      const res = await apiRequest('confirm_booking', {
+        method: 'POST',
+        body: { booking_id: b.id, staff_id: user.id, verify_gcash: true },
+      });
+      loadAll();
+      if (selectedBooking?.id === b.id) setSelectedBooking(res.booking);
+      onNotify(`Booking ${b.booking_no} confirmed & GCash verified!`, 'success');
+    } catch (err) {
+      onNotify(err.message, 'error');
+    }
+  };
+
+  // Mark No-show (30 mins after pick-up time)
+  const handleMarkNoShow = async (b) => {
+    try {
+      await apiRequest('cancel_booking', {
+        method: 'POST',
+        body: {
+          booking_id: b.id,
+          user_id: user.id,
+          is_no_show: true,
+          cancel_reason: 'Marked No-Show by staff (30+ mins past pick-up time)',
+        },
+      });
+      loadAll();
+      onNotify(`Booking ${b.booking_no} marked as No-Show.`, 'info');
+    } catch (err) {
+      onNotify(err.message, 'error');
+    }
+  };
+
+  // Complete Staff Pick-up (Start Rental)
+  const handleStartRental = async () => {
+    if (!selectedBooking) return;
+    try {
+      const assignmentsPayload = Object.entries(puAssignments).map(([bhId, val]) => ({
+        booking_helmet_id: Number(bhId),
+        helmet_unit_id: Number(val.helmet_unit_id),
+        notes: val.notes,
+      }));
+      const res = await apiRequest('pickup_booking', {
+        method: 'POST',
+        body: {
+          booking_id: selectedBooking.id,
+          staff_id: user.id,
+          deposit_type: puDepositType,
+          id_type: puDepositType === 'id' ? puIdType : null,
+          id_last4: puDepositType === 'id' ? puIdLast4 : null,
+          assignments: assignmentsPayload,
+        },
+      });
+      setSelectedBooking(res.booking);
+      await loadAll();
+      onNotify(`Rental started for ${res.booking.booking_no}! Status is now ACTIVE.`, 'success');
+    } catch (err) {
+      onNotify(err.message, 'error');
+    }
+  };
+
+  // Complete Staff Return & Inspection + Deposit Settlement
+  const handleCompleteReturn = async () => {
+    if (!selectedBooking) return;
+    try {
+      // Calculate simulated returned_at timestamp if retUseCustomLate is enabled (for defense testing of 50 mins vs 10 mins late)
+      let returnedAtStr = null;
+      if (retUseCustomLate) {
+        const dueMs = new Date(selectedBooking.due_at.replace(' ', 'T')).getTime();
+        const simDate = new Date(dueMs + Number(retMinutesOverride) * 60 * 1000);
+        const pad = (n) => String(n).padStart(2, '0');
+        returnedAtStr = `${simDate.getFullYear()}-${pad(simDate.getMonth() + 1)}-${pad(simDate.getDate())} ${pad(
+          simDate.getHours()
+        )}:${pad(simDate.getMinutes())}:00`;
+      }
+
+      const helmetResults = (selectedBooking.helmets || []).map((bh) => ({
+        booking_helmet_id: bh.id,
+        condition: retHelmetConds[bh.id] || 'ok',
+      }));
+
+      const extraReturns = (selectedBooking.extras || []).map((be) => ({
+        booking_extra_id: be.id,
+        lost_or_damaged_qty: Number(retExtraLost[be.id] || 0),
+      }));
+
+      const res = await apiRequest('return_booking', {
+        method: 'POST',
+        body: {
+          booking_id: selectedBooking.id,
+          staff_id: user.id,
+          returned_at: returnedAtStr,
+          helmet_results: helmetResults,
+          extra_returns: extraReturns,
+        },
+      });
+      setSelectedBooking(res.booking);
+      await loadAll();
+      onNotify(
+        `Return completed for ${res.booking.booking_no}! Deposit settled & helmets sent to Sanitizing.`,
+        'success'
+      );
+    } catch (err) {
+      onNotify(err.message, 'error');
+    }
+  };
+
+  // Update helmet unit status (Mark Sanitized -> Available, Maintenance, etc.)
+  const handleUnitStatus = async (unitId, newStatus) => {
+    try {
+      await apiRequest('units', {
+        method: 'POST',
+        body: { sub_action: 'update_status', unit_id: unitId, status: newStatus },
+      });
+      await loadAll();
+      onNotify(`Helmet unit marked as ${newStatus.toUpperCase()}!`, 'success');
+    } catch (err) {
+      onNotify(err.message, 'error');
+    }
+  };
+
+  const handleAddHelmetUnit = async (e) => {
+    e.preventDefault();
+    try {
+      await apiRequest('units', {
+        method: 'POST',
+        body: {
+          sub_action: 'create',
+          code: newUnitCode,
+          helmet_type_id: Number(newUnitType),
+          brand: newUnitBrand,
+          size: newUnitSize,
+          color: newUnitColor,
+        },
+      });
+      setNewUnitCode('');
+      await loadAll();
+      onNotify(`Added new helmet unit ${newUnitCode}!`, 'success');
+    } catch (err) {
+      onNotify(err.message, 'error');
+    }
+  };
+
+  // Live Return Fee Calculator values (matches PDF Page 3 & Page 11 Screen 7)
+  const computeLiveReturnCalc = () => {
+    if (!selectedBooking) return null;
+    const grace = Number(catalog.settings?.grace_minutes || 15);
+    const lateRate = Number(catalog.settings?.late_fee_per_hour || 50);
+    // Each helmet can have its own hours, so each one has its own due time.
+    // A helmet with fewer hours is due (booking hours - its hours) earlier, so it is that much more late.
+    const helmetsArr = selectedBooking.helmets || [];
+    const helmetCount = helmetsArr.length;
+    const bookingHours = Number(selectedBooking.hours || 0);
+    const perHelmetLate = helmetsArr.map((bh) => {
+      const mins = retUseCustomLate
+        ? Math.max(0, Number(retMinutesOverride) + (bookingHours - Number(bh.hours || bookingHours)) * 60)
+        : Number(bh.minutes_late ?? selectedBooking.computed?.minutes_late ?? 0);
+      const hrs = mins <= grace ? 0 : Math.ceil(mins / 60);
+      return { bh, mins, hrs };
+    });
+    const minsLate = perHelmetLate.reduce((m, x) => Math.max(m, x.mins), 0);
+    const lateHours = perHelmetLate.reduce((m, x) => Math.max(m, x.hrs), 0);
+    const totalLateHours = perHelmetLate.reduce((s, x) => s + x.hrs, 0);
+    const lateFeeTotal = totalLateHours * lateRate;
+
+    let damageFeeTotal = 0;
+    let lostHelmetTotal = 0;
+    const itemLines = [];
+
+    const lateHelmets = perHelmetLate.filter((x) => x.hrs > 0);
+    const allSameLate = lateHelmets.length === helmetCount && lateHelmets.every((x) => x.hrs === lateHelmets[0]?.hrs);
+    if (lateFeeTotal > 0 && allSameLate) {
+      itemLines.push({
+        label: `Late fee (${helmetCount} helmet${helmetCount > 1 ? 's' : ''} × ${lateHours} hr × PHP ${lateRate})`,
+        amount: lateFeeTotal,
+      });
+    } else {
+      lateHelmets.forEach(({ bh, mins, hrs }) => {
+        itemLines.push({
+          label: `Late fee ${bh.type_name} (${bh.unit_code || bh.size}, ${bh.hours} hr rental): ${mins} min → ${hrs} hr × PHP ${lateRate}`,
+          amount: hrs * lateRate,
+        });
+      });
+    }
+
+    (selectedBooking.helmets || []).forEach((bh) => {
+      const c = retHelmetConds[bh.id] || 'ok';
+      if (c === 'scratch') {
+        damageFeeTotal += 50;
+        itemLines.push({ label: `Scratch on ${bh.type_name} (${bh.unit_code || bh.size})`, amount: 50 });
+      } else if (c === 'broken_visor') {
+        damageFeeTotal += 200;
+        itemLines.push({ label: `Broken visor on ${bh.type_name} (${bh.unit_code || bh.size})`, amount: 200 });
+      } else if (c === 'lost') {
+        const lf = Number(bh.lost_fee || bh.deposit_amount || 1000);
+        lostHelmetTotal += lf;
+        itemLines.push({ label: `Lost ${bh.type_name} (${bh.unit_code || bh.size})`, amount: lf });
+      }
+    });
+
+    let extraFeesTotal = 0;
+    (selectedBooking.extras || []).forEach((be) => {
+      if (Number(be.is_returnable) === 1) {
+        const lQty = Number(retExtraLost[be.id] || 0);
+        if (lQty > 0) {
+          const fee = lQty * Number(be.lost_damage_fee || 100);
+          extraFeesTotal += fee;
+          itemLines.push({ label: `Lost/damaged ${be.extra_name} (×${lQty})`, amount: fee });
+        }
+      }
+    });
+
+    const totalCharges = lateFeeTotal + damageFeeTotal + lostHelmetTotal + extraFeesTotal;
+    const cashDeposit = selectedBooking.deposit_type === 'cash' ? Number(selectedBooking.deposit_total || 0) : 0;
+    const depositRefund = Math.max(0, cashDeposit - totalCharges);
+    const balanceToPay = Math.max(0, totalCharges - cashDeposit);
+
+    return {
+      minsLate,
+      lateHours,
+      helmetCount,
+      lateFeeTotal,
+      damageFeeTotal,
+      lostHelmetTotal,
+      extraFeesTotal,
+      totalCharges,
+      cashDeposit,
+      depositRefund,
+      balanceToPay,
+      itemLines,
+    };
+  };
+
+  const liveCalc = computeLiveReturnCalc();
+
+  const upcomingPickups = bookings.filter((b) => ['pending', 'confirmed'].includes(b.status));
+  const activeList = bookings.filter((b) => b.status === 'active');
+  const overdueList = bookings.filter((b) => b.status === 'overdue');
+
+  const navItems = [
+    { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
+    { id: 'bookings', label: 'Bookings', icon: CalendarCheck },
+    { id: 'pickup', label: 'Pick-up (Check Out)', icon: LogOut, staffWork: true },
+    { id: 'return', label: 'Return & Fees', icon: LogIn, staffWork: true },
+    { id: 'helmets', label: 'Helmets & QR', icon: ShieldCheck },
+    { id: 'extras', label: 'Extras Stock', icon: Package },
+    { id: 'pricing', label: 'Fees & Prices', icon: DollarSign },
+    { id: 'staff', label: 'Staff Accounts', icon: Users },
+    { id: 'settings', label: 'Shop Settings', icon: Settings },
+    { id: 'reports', label: 'Reports', icon: BarChart3 },
+  ].filter((item) => !(isOwner && item.staffWork)); // the owner has no counter work to do
+
+  return (
+    <div className="min-h-[calc(100vh-4rem)] flex flex-col md:flex-row">
+      {/* Left Sidebar (Desktop 1440x900 layout from Figma Prompt 5) */}
+      <aside className="w-full md:w-64 bg-[#1F2328] text-white shrink-0 no-print">
+        <div className="p-4 border-b border-gray-800 flex items-center justify-between">
+          <div>
+            <div className="text-xs uppercase tracking-wider text-gray-400 font-semibold">Shop Console</div>
+            <div className="font-heading font-bold text-sm text-white flex items-center gap-1.5 mt-0.5">
+              {user?.full_name}
+              <span className="bg-[#FF6B00] text-white text-[10px] px-2 py-0.5 rounded uppercase">
+                {isOwner ? 'owner' : user?.role}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <nav className="p-3 space-y-1 flex md:flex-col overflow-x-auto">
+          {navItems.map((item) => {
+            const Icon = item.icon;
+            const active = section === item.id;
+            return (
+              <button
+                key={item.id}
+                onClick={() => setSection(item.id)}
+                className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-card text-xs sm:text-sm font-semibold transition whitespace-nowrap ${
+                  active
+                    ? 'bg-[#FF6B00] text-white shadow-sm'
+                    : 'text-gray-300 hover:bg-gray-800 hover:text-white'
+                }`}
+              >
+                <span className="flex items-center gap-2.5">
+                  <Icon className="w-4 h-4 shrink-0" />
+                  {item.label}
+                </span>
+              </button>
+            );
+          })}
+        </nav>
+
+        {canEdit && (
+        <div className="p-3 mt-4 border-t border-gray-800 hidden md:block">
+          <button
+            onClick={async () => {
+              if (!window.confirm('This erases ALL bookings and restores the demo data. Continue?')) return;
+              try {
+                await apiRequest('reset_demo_worked_example', { method: 'POST' });
+                await loadAll();
+                onNotify('Reset Demo Database: HH-1042 (Rosa Dela Cruz) is ready for Pick-up & Return demo!', 'success');
+              } catch (err) {
+                onNotify(err.message, 'error');
+              }
+            }}
+            className="w-full bg-gray-800 hover:bg-gray-700 text-gray-200 border border-gray-700 rounded-card px-3 py-2 text-xs font-semibold flex items-center justify-center gap-1.5 transition"
+          >
+            <RefreshCw className="w-3.5 h-3.5 text-[#FF6B00]" />
+            Reset Demo Data (HH-1042)
+          </button>
+        </div>
+        )}
+      </aside>
+
+      {/* Main Content Workspace */}
+      <main className="flex-1 p-4 md:p-6 space-y-6 overflow-y-auto">
+        {/* Top Search / QR Scan Bar */}
+        <div className="bg-white rounded-card border border-gray-200 p-4 shadow-sm flex flex-col sm:flex-row items-center justify-between gap-3 no-print">
+          <form onSubmit={handleQuickLookup} className="flex-1 w-full flex items-center gap-2">
+            <div className="relative flex-1">
+              <Search className="w-4 h-4 text-gray-400 absolute left-3.5 top-3" />
+              <input
+                type="text"
+                value={searchCode}
+                onChange={(e) => setSearchCode(e.target.value)}
+                placeholder="Scan or type booking / helmet QR code (e.g. HH-1042, HH-1040, FF-L-01)..."
+                className="w-full pl-10 pr-4 py-2 border border-gray-300 rounded-card text-sm focus:outline-none focus:border-[#FF6B00]"
+              />
+            </div>
+            <button
+              type="submit"
+              className="bg-[#1F2328] hover:bg-gray-800 text-white font-heading font-bold text-xs px-4 py-2.5 rounded-card flex items-center gap-1.5 shrink-0"
+            >
+              <QrCode className="w-4 h-4 text-[#FF6B00]" />
+              Scan / Open
+            </button>
+          </form>
+
+          {/* Quick Demo Buttons for Defense Presentation */}
+          {canEdit && (
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                const hh1042 = bookings.find((b) => b.booking_no === 'HH-1042') || bookings[0];
+                if (hh1042) {
+                  if (['pending', 'confirmed'].includes(hh1042.status)) {
+                    openBookingForPickup(hh1042);
+                  } else {
+                    openBookingForReturn(hh1042, true);
+                  }
+                }
+              }}
+              className="bg-orange-50 hover:bg-orange-100 text-[#FF6B00] border border-orange-200 px-3 py-2 rounded-card text-xs font-bold flex items-center gap-1.5"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              Demo HH-1042 (Rosa)
+            </button>
+          </div>
+          )}
+        </div>
+
+        {isOwner && (
+          <div className="bg-blue-50 border border-blue-200 text-blue-900 rounded-card px-4 py-3 text-sm flex items-center gap-2 no-print">
+            <Eye className="w-4 h-4 shrink-0" />
+            <span>
+              <b>Owner view-only mode.</b> You can see all records: bookings, helmets, sales, prices, staff and reports, and add new staff accounts.
+              Staff handle all the work at the counter.
+            </span>
+          </div>
+        )}
+
+        {/* =============================================================== */}
+        {/* 1. STAFF DASHBOARD (Figma Prompt 5) */}
+        {/* =============================================================== */}
+        {section === 'dashboard' && (
+          <div className="space-y-6">
+            {/* 5 Stat Cards */}
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4">
+              <div className="bg-white rounded-card border border-gray-200 p-4 shadow-sm">
+                <div className="text-xs text-gray-500 font-semibold">Pick-ups Today</div>
+                <div className="font-heading font-extrabold text-2xl text-[#1F2328] mt-1">
+                  {statsData.stats?.pickups_today ?? upcomingPickups.length}
+                </div>
+                <div className="text-[11px] text-blue-600 mt-1">Pending & Confirmed</div>
+              </div>
+
+              <div className="bg-white rounded-card border border-gray-200 p-4 shadow-sm">
+                <div className="text-xs text-gray-500 font-semibold">Active Rentals</div>
+                <div className="font-heading font-extrabold text-2xl text-[#2E7D32] mt-1">
+                  {statsData.stats?.active_rentals ?? activeList.length}
+                </div>
+                <div className="text-[11px] text-emerald-600 mt-1">Currently on road</div>
+              </div>
+
+              <div className="bg-[#FF6B00] text-white rounded-card p-4 shadow-sm">
+                <div className="text-xs uppercase tracking-wider opacity-90 font-semibold">Overdue</div>
+                <div className="font-heading font-extrabold text-2xl mt-1">
+                  {statsData.stats?.overdue_count ?? overdueList.length}
+                </div>
+                <div className="text-[11px] opacity-90 mt-1">&gt;15m past due time</div>
+              </div>
+
+              <div className="bg-white rounded-card border border-gray-200 p-4 shadow-sm">
+                <div className="text-xs text-gray-500 font-semibold">Available Helmets</div>
+                <div className="font-heading font-extrabold text-2xl text-[#1F2328] mt-1">
+                  {statsData.stats?.available_helmets ?? 0}
+                </div>
+                <div className="text-[11px] text-amber-600 mt-1">
+                  {statsData.stats?.sanitizing_helmets ?? 0} in Sanitizing
+                </div>
+              </div>
+
+              <div className="bg-white rounded-card border border-gray-200 p-4 shadow-sm col-span-2 sm:col-span-1">
+                <div className="text-xs text-gray-500 font-semibold">Verified Sales</div>
+                <div className="font-heading font-extrabold text-2xl text-[#FF6B00] mt-1">
+                  {formatPHP(statsData.stats?.sales_today ?? 0)}
+                </div>
+                <div className="text-[11px] text-gray-500 mt-1">
+                  Deposits held: {formatPHP(statsData.stats?.deposits_held ?? 0)}
+                </div>
+              </div>
+            </div>
+
+            {/* Helmet Availability Strip by Type and Size */}
+            <div className="bg-white rounded-card border border-gray-200 p-4 shadow-sm">
+              <div className="flex items-center justify-between mb-3">
+                <h3 className="font-heading font-bold text-sm text-[#1F2328]">
+                  Live Helmet Availability Strip (by Type & Size)
+                </h3>
+                <button
+                  onClick={() => setSection('helmets')}
+                  className="text-xs text-[#FF6B00] font-semibold hover:underline"
+                >
+                  {canEdit ? 'Manage Inventory & Sanitizing →' : 'View All Helmets →'}
+                </button>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                {catalog.helmet_types.map((ht) => (
+                  <div key={ht.id} className="bg-gray-50 rounded-lg p-3 border border-gray-200">
+                    <div className="flex justify-between items-center mb-2">
+                      <span className="font-heading font-bold text-sm text-[#1F2328]">{ht.name}</span>
+                      <span className="text-xs font-semibold text-[#FF6B00]">{formatPHP(ht.hourly_rate)}/hr</span>
+                    </div>
+                    <div className="grid grid-cols-4 gap-1.5 text-center">
+                      {['S', 'M', 'L', 'XL'].map((sz) => {
+                        const free = ht.availability?.[sz] ?? 0;
+                        return (
+                          <div
+                            key={sz}
+                            className={`rounded py-1 px-1 text-xs border ${
+                              free > 0
+                                ? 'bg-white border-gray-200 text-[#1F2328]'
+                                : 'bg-red-50 border-red-200 text-[#D32F2F]'
+                            }`}
+                          >
+                            <div className="font-bold">{sz}</div>
+                            <div className="text-[10px]">{free} free</div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {/* 3 Columns of Booking Cards: Upcoming Pick-ups, Active, Overdue */}
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
+              {/* Column 1: Upcoming Pick-ups */}
+              <div className="bg-white rounded-card border border-gray-200 p-4 shadow-sm space-y-3">
+                <div className="flex items-center justify-between border-b border-gray-100 pb-2">
+                  <h3 className="font-heading font-bold text-sm text-[#1F2328]">
+                    Upcoming Pick-ups ({upcomingPickups.length})
+                  </h3>
+                  <span className="text-[11px] text-blue-600 font-semibold">Verify & Check Out</span>
+                </div>
+
+                {upcomingPickups.length === 0 ? (
+                  <p className="text-xs text-gray-400 py-4 text-center">No pending pick-ups.</p>
+                ) : (
+                  upcomingPickups.map((b) => (
+                    <div key={b.id} className="border border-gray-200 rounded-card p-3.5 space-y-2 hover:border-[#FF6B00] transition">
+                      <div className="flex items-center justify-between">
+                        <span className="font-heading font-extrabold text-base text-[#1F2328]">{b.booking_no}</span>
+                        <StatusBadge status={b.status} />
+                      </div>
+                      <div className="text-xs font-semibold text-gray-800">{b.customer_name}</div>
+                      <div className="text-[11px] text-gray-500">
+                        Pick-up: {formatDateTime(b.pickup_at)} · {b.hours} hrs
+                      </div>
+                      <div className="text-xs text-gray-700">
+                        {b.helmets?.map((h) => `${h.type_name} (${h.size})`).join(', ')}
+                      </div>
+                      <div className="flex items-center justify-between pt-2 border-t border-gray-100">
+                        <span className="font-heading font-bold text-xs text-[#FF6B00]">
+                          {formatPHP(Number(b.rental_total) + Number(b.extras_total))} ({b.payment_method.toUpperCase()})
+                        </span>
+                        {canEdit && (
+                        <div className="flex items-center gap-1.5">
+                          {b.status === 'pending' && (
+                            <button
+                              onClick={() => handleConfirmBooking(b)}
+                              className="bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-bold px-2.5 py-1 rounded"
+                            >
+                              Verify & Confirm
+                            </button>
+                          )}
+                          <button
+                            onClick={() => openBookingForPickup(b)}
+                            className="bg-[#FF6B00] hover:bg-orange-600 text-white text-[11px] font-bold px-2.5 py-1 rounded"
+                          >
+                            Pick-up →
+                          </button>
+                        </div>
+                        )}
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+
+              {/* Column 2: Active Rentals */}
+              <div className="bg-white rounded-card border border-gray-200 p-4 shadow-sm space-y-3">
+                <div className="flex items-center justify-between border-b border-gray-100 pb-2">
+                  <h3 className="font-heading font-bold text-sm text-[#1F2328]">
+                    Active Rentals ({activeList.length})
+                  </h3>
+                  <span className="text-[11px] text-emerald-600 font-semibold">Out with Customer</span>
+                </div>
+
+                {activeList.length === 0 ? (
+                  <p className="text-xs text-gray-400 py-4 text-center">No active rentals right now.</p>
+                ) : (
+                  activeList.map((b) => (
+                    <div key={b.id} className="border border-gray-200 rounded-card p-3.5 space-y-2 hover:border-emerald-500 transition">
+                      <div className="flex items-center justify-between">
+                        <span className="font-heading font-extrabold text-base text-[#1F2328]">{b.booking_no}</span>
+                        <StatusBadge status={b.status} />
+                      </div>
+                      <div className="text-xs font-semibold text-gray-800">{b.customer_name}</div>
+                      <div className="text-[11px] text-emerald-700 font-semibold">
+                        Due back: {formatDateTime(b.due_at)}
+                      </div>
+                      <div className="flex flex-wrap gap-1">
+                        {b.helmets?.map((h) => (
+                          <span
+                            key={h.id}
+                            className="text-[10px] font-mono bg-gray-900 text-[#FF6B00] px-2 py-0.5 rounded font-bold"
+                          >
+                            {h.unit_code || `${h.type_name} ${h.size}`}
+                          </span>
+                        ))}
+                      </div>
+                      <div className="flex items-center justify-between pt-2 border-t border-gray-100">
+                        <span className="text-[11px] text-gray-500">
+                          Deposit: {b.deposit_type === 'cash' ? formatPHP(b.deposit_total) : `ID (${b.id_last4})`}
+                        </span>
+                        {canEdit && (
+                        <div className="flex gap-1.5">
+                          <button
+                            onClick={() => openBookingForReturn(b, false)}
+                            className="bg-[#1F2328] hover:bg-gray-800 text-white text-[11px] font-bold px-2.5 py-1 rounded"
+                          >
+                            Return & Inspect →
+                          </button>
+                        </div>
+                        )}
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+
+              {/* Column 3: Overdue Rentals */}
+              <div className="bg-white rounded-card border-2 border-[#FF6B00] p-4 shadow-sm space-y-3">
+                <div className="flex items-center justify-between border-b border-orange-100 pb-2">
+                  <h3 className="font-heading font-bold text-sm text-[#FF6B00] flex items-center gap-1.5">
+                    <AlertTriangle className="w-4 h-4" />
+                    Overdue ({overdueList.length})
+                  </h3>
+                  <span className="text-[11px] text-[#D32F2F] font-semibold">Accruing PHP 50/hr/helmet</span>
+                </div>
+
+                {overdueList.length === 0 ? (
+                  <p className="text-xs text-gray-400 py-4 text-center">No overdue rentals.</p>
+                ) : (
+                  overdueList.map((b) => (
+                    <div key={b.id} className="bg-orange-50/60 border border-orange-200 rounded-card p-3.5 space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="font-heading font-extrabold text-base text-[#1F2328]">{b.booking_no}</span>
+                        <StatusBadge status={b.status} />
+                      </div>
+                      <div className="text-xs font-semibold text-gray-800">
+                        {b.customer_name} · {b.customer_phone}
+                      </div>
+                      <div className="text-[11px] text-[#D32F2F] font-bold">
+                        Due: {formatDateTime(b.due_at)} ({b.computed?.minutes_late} mins late · {b.computed?.late_hours} hr charged)
+                      </div>
+                      <div className="flex items-center justify-between pt-2 border-t border-orange-200">
+                        <span className="text-xs font-bold text-[#D32F2F]">
+                          Est. Late Fee: {formatPHP(b.computed?.estimated_late_fee)}
+                        </span>
+                        {canEdit && (
+                        <button
+                          onClick={() => openBookingForReturn(b, false)}
+                          className="bg-[#FF6B00] hover:bg-orange-600 text-white text-[11px] font-bold px-3 py-1 rounded"
+                        >
+                          Process Return →
+                        </button>
+                        )}
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* =============================================================== */}
+        {/* 2. STAFF PICK-UP SCREEN (5-Step Check-out from Figma Prompt 6) */}
+        {/* =============================================================== */}
+        {section === 'pickup' && (
+          <div className="space-y-6 max-w-4xl">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="font-heading font-extrabold text-2xl text-[#1F2328]">
+                  Pick-up (Check Out) Screen
+                </h2>
+                <p className="text-xs text-gray-500">
+                  Verify customer ID or cash deposit, confirm payment, scan each helmet QR to assign unit, and start rental.
+                </p>
+              </div>
+              <div className="flex gap-2">
+                {upcomingPickups.map((b) => (
+                  <button
+                    key={b.id}
+                    onClick={() => openBookingForPickup(b)}
+                    className={`px-3 py-1.5 rounded-card text-xs font-bold border ${
+                      selectedBooking?.id === b.id
+                        ? 'bg-[#1F2328] text-white border-[#1F2328]'
+                        : 'bg-white text-gray-700 border-gray-300'
+                    }`}
+                  >
+                    {b.booking_no} · {b.customer_name}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {!selectedBooking ? (
+              <div className="bg-white rounded-card p-8 text-center border border-gray-200">
+                <p className="text-gray-500 mb-3">Select an upcoming booking above or scan a customer booking QR code.</p>
+              </div>
+            ) : (
+              <div className="bg-white rounded-card border border-gray-200 p-6 shadow-sm space-y-6">
+                <div className="flex flex-wrap items-center justify-between border-b border-gray-200 pb-4 gap-4">
+                  <div>
+                    <div className="flex items-center gap-2.5">
+                      <span className="font-heading font-extrabold text-2xl text-[#1F2328]">
+                        Pick-up · {selectedBooking.booking_no} · {selectedBooking.customer_name}
+                      </span>
+                      <StatusBadge status={selectedBooking.status} />
+                    </div>
+                    <div className="text-xs text-gray-500 mt-1">
+                      Phone: {selectedBooking.customer_phone} · Duration: {selectedBooking.hours} hrs · Scheduled:{' '}
+                      {formatDateTime(selectedBooking.pickup_at)}
+                    </div>
+                  </div>
+                  <QRCodeSVG value={selectedBooking.booking_no} size={72} />
+                </div>
+
+                {/* STEP 1 & 2: Verify Customer ID & Record Deposit */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+                  <div className="bg-gray-50 rounded-card p-4 border border-gray-200 space-y-3">
+                    <div className="font-heading font-bold text-sm text-[#1F2328]">
+                      Step 1 & 2: Deposit & Customer ID Verification
+                    </div>
+                    <div className="flex gap-3">
+                      <button
+                        type="button"
+                        onClick={() => setPuDepositType('cash')}
+                        className={`flex-1 py-2 px-3 rounded-lg text-xs font-bold border ${
+                          puDepositType === 'cash'
+                            ? 'bg-[#1F2328] text-white border-[#1F2328]'
+                            : 'bg-white text-gray-700 border-gray-300'
+                        }`}
+                      >
+                        Cash Deposit (
+                        {formatPHP(
+                          (selectedBooking.helmets || []).reduce((s, h) => s + Number(h.deposit_amount), 0)
+                        )}
+                        )
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPuDepositType('id')}
+                        className={`flex-1 py-2 px-3 rounded-lg text-xs font-bold border ${
+                          puDepositType === 'id'
+                            ? 'bg-[#1F2328] text-white border-[#1F2328]'
+                            : 'bg-white text-gray-700 border-gray-300'
+                        }`}
+                      >
+                        Hold Valid ID (PHP 0 Cash)
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2 pt-1">
+                      <div>
+                        <label className="block text-[11px] font-semibold text-gray-600 mb-1">
+                          ID Type Checked
+                        </label>
+                        <select
+                          value={puIdType}
+                          onChange={(e) => setPuIdType(e.target.value)}
+                          className="w-full border border-gray-300 rounded-lg px-2.5 py-1.5 text-xs bg-white"
+                        >
+                          <option>PhilSys National ID</option>
+                          <option>LTO Driver&apos;s License</option>
+                          <option>Passport</option>
+                          <option>UMID / SSS ID</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-semibold text-gray-600 mb-1">
+                          Last 4 Digits
+                        </label>
+                        <input
+                          type="text"
+                          maxLength={4}
+                          value={puIdLast4}
+                          onChange={(e) => setPuIdLast4(e.target.value.replace(/\D/g, ''))}
+                          className="w-full border border-gray-300 rounded-lg px-2.5 py-1.5 text-xs font-mono bg-white"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* STEP 3: Rental Payment Status */}
+                  <div className="bg-gray-50 rounded-card p-4 border border-gray-200 space-y-3">
+                    <div className="font-heading font-bold text-sm text-[#1F2328]">
+                      Step 3: Rental Payment ({formatPHP(Number(selectedBooking.rental_total) + Number(selectedBooking.extras_total))})
+                    </div>
+                    {selectedBooking.payment_method === 'gcash' ? (
+                      <div className="bg-emerald-50 border border-emerald-200 rounded-lg p-3 text-xs text-emerald-900 space-y-1">
+                        <div className="font-bold flex items-center gap-1.5 text-[#2E7D32]">
+                          <CheckCircle2 className="w-4 h-4" />
+                          GCash Payment ({selectedBooking.payment_status.toUpperCase()})
+                        </div>
+                        <div>
+                          Reference No:{' '}
+                          <span className="font-mono font-bold">
+                            {selectedBooking.payments?.[0]?.reference_no || 'GC-VERIFIED'}
+                          </span>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="bg-amber-50 border border-amber-200 rounded-lg p-3 text-xs text-amber-900 space-y-1">
+                        <div className="font-bold">Collect Cash at Pick-up</div>
+                        <div>
+                          Collect{' '}
+                          <strong>
+                            {formatPHP(Number(selectedBooking.rental_total) + Number(selectedBooking.extras_total))}
+                          </strong>{' '}
+                          rental fee in cash now.
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* STEP 4: Assign Physical Helmet Units via QR Scan + Pre-Rental Inspection */}
+                <div className="space-y-3">
+                  <div className="font-heading font-bold text-sm text-[#1F2328]">
+                    Step 4: Assign Physical Helmets (Scan QR Label & Record Pick-up Inspection)
+                  </div>
+                  <div className="space-y-3">
+                    {(selectedBooking.helmets || []).map((bh, idx) => {
+                      const matchingUnits = units.filter(
+                        (u) =>
+                          Number(u.helmet_type_id) === Number(bh.helmet_type_id) &&
+                          u.size === bh.size &&
+                          (u.status === 'available' || Number(u.id) === Number(bh.helmet_unit_id))
+                      );
+                      const currentUnitId = puAssignments[bh.id]?.helmet_unit_id || '';
+                      const assignedUnitObj = units.find((u) => Number(u.id) === Number(currentUnitId));
+
+                      return (
+                        <div
+                          key={bh.id}
+                          className="border border-gray-200 rounded-card p-4 bg-white flex flex-col md:flex-row items-start md:items-center justify-between gap-4"
+                        >
+                          <div className="space-y-1">
+                            <div className="flex items-center gap-2">
+                              <span className="bg-[#1F2328] text-white text-xs font-bold px-2 py-0.5 rounded">
+                                Helmet #{idx + 1}
+                              </span>
+                              <span className="font-heading font-bold text-base text-[#1F2328]">
+                                {bh.type_name} · Size {bh.size} · {bh.hours} {Number(bh.hours) === 1 ? 'hr' : 'hrs'}
+                              </span>
+                              <span className="text-xs text-gray-500">
+                                (Deposit {formatPHP(bh.deposit_amount)})
+                              </span>
+                            </div>
+                            <label className="flex items-center gap-2 text-xs text-emerald-700 font-semibold pt-1">
+                              <input type="checkbox" defaultChecked className="accent-[#2E7D32]" />
+                              Condition OK — No damage at pick-up inspection
+                            </label>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-2 w-full md:w-auto">
+                            <select
+                              value={currentUnitId}
+                              onChange={(e) =>
+                                setPuAssignments({
+                                  ...puAssignments,
+                                  [bh.id]: { ...puAssignments[bh.id], helmet_unit_id: e.target.value },
+                                })
+                              }
+                              className="border border-gray-300 rounded-card px-3 py-2 text-xs font-mono font-bold bg-gray-50"
+                            >
+                              <option value="">-- Select QR Unit --</option>
+                              {matchingUnits.map((u) => (
+                                <option key={u.id} value={u.id}>
+                                  {u.code} ({u.brand} · {u.color})
+                                </option>
+                              ))}
+                            </select>
+
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setScanningForHelmetId(scanningForHelmetId === bh.id ? null : bh.id);
+                                if (matchingUnits[0]) {
+                                  setPuAssignments({
+                                    ...puAssignments,
+                                    [bh.id]: { ...puAssignments[bh.id], helmet_unit_id: matchingUnits[0].id },
+                                  });
+                                  onNotify(`QR Scanned: Assigned unit ${matchingUnits[0].code}`, 'success');
+                                }
+                              }}
+                              className="bg-[#1F2328] hover:bg-gray-800 text-white text-xs font-bold px-3 py-2 rounded-card flex items-center gap-1.5"
+                            >
+                              <Camera className="w-3.5 h-3.5 text-[#FF6B00]" />
+                              Scan QR
+                            </button>
+
+                            {assignedUnitObj && (
+                              <span className="bg-orange-50 text-[#FF6B00] border border-orange-200 font-mono font-bold text-xs px-2.5 py-1.5 rounded-lg">
+                                Assigned: {assignedUnitObj.code}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* STEP 5: Extras Handed Over Checklist & Start Rental Button */}
+                <div className="bg-gray-50 rounded-card p-4 border border-gray-200 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+                  <div>
+                    <div className="font-heading font-bold text-sm text-[#1F2328]">
+                      Step 5: Extras Handed Over Checklist
+                    </div>
+                    {selectedBooking.extras?.length === 0 ? (
+                      <div className="text-xs text-gray-500">No extras requested on this booking.</div>
+                    ) : (
+                      <div className="flex flex-wrap gap-3 mt-1.5">
+                        {selectedBooking.extras?.map((be) => (
+                          <label key={be.id} className="flex items-center gap-1.5 text-xs font-semibold text-gray-800">
+                            <input
+                              type="checkbox"
+                              checked={puExtrasChecked}
+                              onChange={(e) => setPuExtrasChecked(e.target.checked)}
+                              className="accent-[#FF6B00]"
+                            />
+                            {be.extra_name} × {be.qty}
+                          </label>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {['pending', 'confirmed'].includes(selectedBooking.status) ? (
+                    <button
+                      type="button"
+                      onClick={handleStartRental}
+                      className="w-full sm:w-auto bg-[#FF6B00] hover:bg-orange-600 text-white font-heading font-extrabold px-6 py-3.5 rounded-card text-sm shadow-md transition"
+                    >
+                      Start Rental (Due {new Date(Date.now() + selectedBooking.hours * 3600000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })})
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => openBookingForReturn(selectedBooking, true)}
+                      className="w-full sm:w-auto bg-[#2E7D32] hover:bg-emerald-700 text-white font-heading font-bold px-6 py-3 rounded-card text-sm"
+                    >
+                      Rental Active — Proceed to Return Screen →
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* =============================================================== */}
+        {/* 3. STAFF RETURN & FEES SCREEN (Figma Prompt 7 + Worked Example) */}
+        {/* =============================================================== */}
+        {section === 'return' && (
+          <div className="space-y-6">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="font-heading font-extrabold text-2xl text-[#1F2328]">
+                  Return, Inspection & Fee Calculator
+                </h2>
+                <p className="text-xs text-gray-500">
+                  Inspect returned helmets & returnable extras, compute automatic late/damage/lost fees, settle deposit, and send to Sanitizing.
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {bookings
+                  .filter((b) => ['active', 'overdue', 'confirmed'].includes(b.status))
+                  .map((b) => (
+                    <button
+                      key={b.id}
+                      onClick={() => openBookingForReturn(b, b.booking_no === 'HH-1042')}
+                      className={`px-3 py-1.5 rounded-card text-xs font-bold border ${
+                        selectedBooking?.id === b.id
+                          ? 'bg-[#1F2328] text-white border-[#1F2328]'
+                          : 'bg-white text-gray-700 border-gray-300'
+                      }`}
+                    >
+                      {b.booking_no} · {b.customer_name}
+                    </button>
+                  ))}
+              </div>
+            </div>
+
+            {!selectedBooking ? (
+              <div className="bg-white rounded-card p-8 text-center border border-gray-200">
+                <p className="text-gray-500">Select an active/overdue booking above to inspect and settle.</p>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+                {/* Left 2 Columns: Helmet Inspection & Returnable Extras */}
+                <div className="lg:col-span-2 space-y-5">
+                  {/* Header with Late Simulation Toggle for Defense Checklist */}
+                  <div className="bg-white rounded-card border border-gray-200 p-5 shadow-sm space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <span className="font-heading font-extrabold text-xl text-[#1F2328]">
+                          Return · {selectedBooking.booking_no} ({selectedBooking.customer_name})
+                        </span>
+                        <div className="text-xs text-gray-500 mt-0.5">
+                          Due: {formatDateTime(selectedBooking.due_at)} · Deposit:{' '}
+                          {selectedBooking.deposit_type === 'cash'
+                            ? `Cash ${formatPHP(selectedBooking.deposit_total)}`
+                            : `Held ID (${selectedBooking.id_type} · ${selectedBooking.id_last4})`}
+                        </div>
+                      </div>
+
+                      {liveCalc?.lateHours > 0 ? (
+                        <span className="bg-orange-100 text-[#FF6B00] border border-orange-300 px-3 py-1 rounded-full text-xs font-bold">
+                          {liveCalc.minsLate} min late → {liveCalc.lateHours} hr charged
+                        </span>
+                      ) : (
+                        <span className="bg-emerald-100 text-[#2E7D32] border border-emerald-300 px-3 py-1 rounded-full text-xs font-bold">
+                          Within 15-min grace period (PHP 0 late fee)
+                        </span>
+                      )}
+                    </div>
+
+                    {/* Defense Checklist Simulator Bar: Test 50 mins late vs 10 mins late vs On-time */}
+                    <div className="bg-gray-50 border border-gray-200 rounded-lg p-3 flex flex-wrap items-center justify-between gap-3">
+                      <div className="text-xs">
+                        <span className="font-bold text-[#1F2328]">Defense Return Time Tester:</span>{' '}
+                        <span className="text-gray-600">
+                          Test the 15-minute grace rule & worked example calculation
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRetUseCustomLate(true);
+                            setRetMinutesOverride(0);
+                          }}
+                          className={`px-2.5 py-1 rounded text-xs font-bold border ${
+                            retUseCustomLate && retMinutesOverride === 0
+                              ? 'bg-[#2E7D32] text-white border-[#2E7D32]'
+                              : 'bg-white text-gray-700'
+                          }`}
+                        >
+                          On Time (0m)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRetUseCustomLate(true);
+                            setRetMinutesOverride(10);
+                          }}
+                          className={`px-2.5 py-1 rounded text-xs font-bold border ${
+                            retUseCustomLate && retMinutesOverride === 10
+                              ? 'bg-[#2E7D32] text-white border-[#2E7D32]'
+                              : 'bg-white text-gray-700'
+                          }`}
+                        >
+                          10m Late (Grace = PHP 0)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRetUseCustomLate(true);
+                            setRetMinutesOverride(50);
+                          }}
+                          className={`px-2.5 py-1 rounded text-xs font-bold border ${
+                            retUseCustomLate && retMinutesOverride === 50
+                              ? 'bg-[#FF6B00] text-white border-[#FF6B00]'
+                              : 'bg-white text-gray-700'
+                          }`}
+                        >
+                          50m Late (Worked Example = 1 hr)
+                        </button>
+                        <input
+                          type="number"
+                          min={0}
+                          value={retMinutesOverride}
+                          onChange={(e) => {
+                            setRetUseCustomLate(true);
+                            setRetMinutesOverride(Number(e.target.value));
+                          }}
+                          className="w-16 border border-gray-300 rounded px-2 py-1 text-xs font-mono bg-white"
+                          title="Minutes late"
+                        />
+                        <span className="text-xs text-gray-500">mins</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Inspect Each Helmet: OK / Scratch (PHP 50) / Broken visor (PHP 200) / Lost */}
+                  <div className="bg-white rounded-card border border-gray-200 p-5 shadow-sm space-y-4">
+                    <h3 className="font-heading font-bold text-base text-[#1F2328]">
+                      1. Helmet Return Inspection
+                    </h3>
+                    <div className="space-y-3">
+                      {(selectedBooking.helmets || []).map((bh) => {
+                        const cond = retHelmetConds[bh.id] || 'ok';
+                        const options = [
+                          { id: 'ok', label: 'OK (No Damage)', fee: 'PHP 0', color: 'bg-[#2E7D32] text-white' },
+                          { id: 'scratch', label: 'Scratch', fee: 'PHP 50', color: 'bg-[#F9A825] text-gray-900' },
+                          {
+                            id: 'broken_visor',
+                            label: 'Broken Visor',
+                            fee: 'PHP 200',
+                            color: 'bg-[#FF6B00] text-white',
+                          },
+                          {
+                            id: 'lost',
+                            label: 'Lost Helmet',
+                            fee: formatPHP(bh.lost_fee || bh.deposit_amount),
+                            color: 'bg-[#D32F2F] text-white',
+                          },
+                        ];
+
+                        return (
+                          <div key={bh.id} className="border border-gray-200 rounded-card p-4 space-y-3">
+                            <div className="flex items-center justify-between">
+                              <div>
+                                <span className="font-heading font-bold text-base text-[#1F2328]">
+                                  {bh.type_name} (Size {bh.size}) · {bh.hours} {Number(bh.hours) === 1 ? 'hr' : 'hrs'}
+                                </span>
+                                <span className="ml-2 font-mono text-xs font-bold bg-gray-900 text-[#FF6B00] px-2 py-0.5 rounded">
+                                  {bh.unit_code || 'Assigned at Pick-up'}
+                                </span>
+                                {bh.due_at && (
+                                  <span className="ml-2 text-xs text-gray-500">due {formatDateTime(bh.due_at)}</span>
+                                )}
+                              </div>
+                              <span className="text-xs text-gray-500">
+                                Lost fee: {formatPHP(bh.lost_fee || bh.deposit_amount)}
+                              </span>
+                            </div>
+
+                            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                              {options.map((opt) => {
+                                const active = cond === opt.id;
+                                return (
+                                  <button
+                                    key={opt.id}
+                                    type="button"
+                                    onClick={() => setRetHelmetConds({ ...retHelmetConds, [bh.id]: opt.id })}
+                                    className={`py-2 px-2 rounded-lg text-xs font-bold border transition ${
+                                      active
+                                        ? `${opt.color} border-transparent shadow-sm`
+                                        : 'bg-gray-50 text-gray-700 border-gray-200 hover:bg-gray-100'
+                                    }`}
+                                  >
+                                    <div>{opt.label}</div>
+                                    <div className="text-[10px] opacity-90">{opt.fee}</div>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Returnable Extras Checklist */}
+                  <div className="bg-white rounded-card border border-gray-200 p-5 shadow-sm space-y-3">
+                    <h3 className="font-heading font-bold text-base text-[#1F2328]">
+                      2. Returnable Extras Checklist (Lost / Damaged = PHP 100 each)
+                    </h3>
+                    {selectedBooking.extras?.length === 0 ? (
+                      <p className="text-xs text-gray-500">No extras on this booking.</p>
+                    ) : (
+                      <div className="divide-y divide-gray-100">
+                        {selectedBooking.extras?.map((be) => {
+                          const isRet = Number(be.is_returnable) === 1;
+                          const lostBroken = Number(retExtraLost[be.id] || 0) > 0;
+                          return (
+                            <div key={be.id} className="py-2.5 flex items-center justify-between text-sm">
+                              <div>
+                                <span className="font-semibold text-[#1F2328]">
+                                  {be.extra_name} × {be.qty}
+                                </span>
+                                <span className="text-xs text-gray-500 ml-2">
+                                  ({isRet ? 'Must be returned & checked' : 'Kept by customer for hygiene'})
+                                </span>
+                              </div>
+                              {isRet ? (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setRetExtraLost({
+                                      ...retExtraLost,
+                                      [be.id]: lostBroken ? 0 : be.qty,
+                                    })
+                                  }
+                                  className={`px-3 py-1 rounded-lg text-xs font-bold border ${
+                                    lostBroken
+                                      ? 'bg-[#D32F2F] text-white border-[#D32F2F]'
+                                      : 'bg-emerald-50 text-[#2E7D32] border-emerald-200'
+                                  }`}
+                                >
+                                  {lostBroken ? 'Lost / Damaged (+PHP 100)' : 'Returned OK (PHP 0)'}
+                                </button>
+                              ) : (
+                                <span className="text-xs text-gray-400">Customer keeps</span>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* Right Panel: Live Fee Calculator & Deposit Settlement (PDF Page 3 & Page 11) */}
+                <div className="bg-[#1F2328] text-white rounded-card p-5 shadow-lg flex flex-col justify-between space-y-5 h-fit">
+                  <div className="space-y-4">
+                    <div className="border-b border-gray-700 pb-3">
+                      <div className="text-xs uppercase tracking-wider text-[#FF6B00] font-bold">
+                        Automatic Fee Calculator
+                      </div>
+                      <h3 className="font-heading font-extrabold text-xl">Deposit Settlement</h3>
+                    </div>
+
+                    {/* Itemized Charges */}
+                    <div className="space-y-2 text-xs">
+                      <div className="text-gray-400 font-semibold uppercase">Itemized Return Charges</div>
+                      {liveCalc?.itemLines.length === 0 ? (
+                        <div className="text-emerald-400 py-2">No late, damage, or lost fees! (PHP 0)</div>
+                      ) : (
+                        liveCalc?.itemLines.map((line, i) => (
+                          <div key={i} className="flex justify-between items-center py-1 border-b border-gray-800">
+                            <span className="text-gray-200">{line.label}</span>
+                            <span className="font-mono font-bold text-[#FF6B00]">{formatPHP(line.amount)}</span>
+                          </div>
+                        ))
+                      )}
+                    </div>
+
+                    {/* Totals & Formula */}
+                    <div className="bg-gray-800/90 rounded-card p-4 space-y-2.5 border border-gray-700 text-sm">
+                      <div className="flex justify-between">
+                        <span className="text-gray-300">Total Charges:</span>
+                        <span className="font-heading font-bold text-white">
+                          {formatPHP(liveCalc?.totalCharges)}
+                        </span>
+                      </div>
+
+                      {selectedBooking.deposit_type === 'cash' ? (
+                        <>
+                          <div className="flex justify-between">
+                            <span className="text-gray-300">Cash Deposit Held:</span>
+                            <span className="font-heading font-bold text-white">
+                              {formatPHP(liveCalc?.cashDeposit)}
+                            </span>
+                          </div>
+                          <div className="border-t border-gray-700 pt-2 flex justify-between items-center">
+                            <span className="font-heading font-bold text-emerald-400">Deposit Refund:</span>
+                            <span className="font-heading font-extrabold text-xl text-emerald-400">
+                              {formatPHP(liveCalc?.depositRefund)}
+                            </span>
+                          </div>
+                          {liveCalc?.balanceToPay > 0 && (
+                            <div className="border-t border-gray-700 pt-2 flex justify-between items-center text-red-400">
+                              <span className="font-heading font-bold">Balance to Pay:</span>
+                              <span className="font-heading font-extrabold text-lg">
+                                {formatPHP(liveCalc?.balanceToPay)}
+                              </span>
+                            </div>
+                          )}
+                        </>
+                      ) : (
+                        <div className="border-t border-gray-700 pt-2 space-y-1">
+                          <div className="text-xs text-amber-300 font-semibold">
+                            Held ID: {selectedBooking.id_type} ({selectedBooking.id_last4})
+                          </div>
+                          <div className="text-xs text-gray-300">
+                            Collect <strong>{formatPHP(liveCalc?.totalCharges)}</strong> in fees, then return held ID to customer.
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="space-y-2.5">
+                    {['pending', 'confirmed'].includes(selectedBooking.status) && (
+                      <div className="text-[11px] text-amber-300 bg-gray-800 p-2.5 rounded">
+                        Note: This booking hasn&apos;t been checked out yet. Click Pick-up first to start rental, or we can start & return it.
+                      </div>
+                    )}
+                    <button
+                      type="button"
+                      onClick={handleCompleteReturn}
+                      disabled={!['active', 'overdue', 'returned'].includes(selectedBooking.status)}
+                      className={`w-full py-3.5 rounded-card font-heading font-extrabold text-sm shadow-md transition ${
+                        ['active', 'overdue', 'returned'].includes(selectedBooking.status)
+                          ? 'bg-[#FF6B00] hover:bg-orange-600 text-white'
+                          : 'bg-gray-700 text-gray-400 cursor-not-allowed'
+                      }`}
+                    >
+                      Settle Deposit & Send Helmets to Sanitizing
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* =============================================================== */}
+        {/* 4. HELMETS INVENTORY & QR LABELS (Figma Prompt 8) */}
+        {/* =============================================================== */}
+        {section === 'helmets' && (
+          <div className="space-y-6">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="font-heading font-extrabold text-2xl text-[#1F2328]">
+                  Helmet Units Inventory & QR Labels
+                </h2>
+                <p className="text-xs text-gray-500">
+                  Every returned helmet goes to Sanitizing before becoming Available again. Damaged helmets go to Maintenance.
+                </p>
+              </div>
+            </div>
+
+            {/* Status Count Summary Cards */}
+            <div className="grid grid-cols-2 sm:grid-cols-6 gap-3">
+              {['available', 'rented', 'sanitizing', 'maintenance', 'lost', 'retired'].map((st) => {
+                const cnt = units.filter((u) => u.status === st).length;
+                return (
+                  <button
+                    key={st}
+                    onClick={() => setUnitFilterStatus(unitFilterStatus === st ? '' : st)}
+                    className={`p-3 rounded-card border text-left transition ${
+                      unitFilterStatus === st
+                        ? 'border-[#FF6B00] bg-orange-50'
+                        : 'bg-white border-gray-200 hover:border-gray-300'
+                    }`}
+                  >
+                    <StatusBadge status={st} />
+                    <div className="font-heading font-extrabold text-xl text-[#1F2328] mt-1.5">{cnt}</div>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Filters + Add Helmet Form */}
+            <div className="bg-white rounded-card border border-gray-200 p-4 shadow-sm flex flex-wrap items-center justify-between gap-4">
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  value={unitFilterType}
+                  onChange={(e) => setUnitFilterType(e.target.value)}
+                  className="border border-gray-300 rounded-card px-3 py-1.5 text-xs"
+                >
+                  <option value="">All Types</option>
+                  {catalog.helmet_types.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.name}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  value={unitFilterSize}
+                  onChange={(e) => setUnitFilterSize(e.target.value)}
+                  className="border border-gray-300 rounded-card px-3 py-1.5 text-xs"
+                >
+                  <option value="">All Sizes</option>
+                  {['S', 'M', 'L', 'XL'].map((s) => (
+                    <option key={s} value={s}>
+                      Size {s}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  value={unitFilterStatus}
+                  onChange={(e) => setUnitFilterStatus(e.target.value)}
+                  className="border border-gray-300 rounded-card px-3 py-1.5 text-xs"
+                >
+                  <option value="">All Statuses</option>
+                  {['available', 'rented', 'sanitizing', 'maintenance', 'lost', 'retired'].map((s) => (
+                    <option key={s} value={s}>
+                      {s.toUpperCase()}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {canEdit && (
+                <form onSubmit={handleAddHelmetUnit} className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="text"
+                    placeholder="QR Code (e.g. FF-M-04)"
+                    value={newUnitCode}
+                    onChange={(e) => setNewUnitCode(e.target.value)}
+                    className="border border-gray-300 rounded-card px-2.5 py-1.5 text-xs font-mono"
+                  />
+                  <select
+                    value={newUnitType}
+                    onChange={(e) => setNewUnitType(e.target.value)}
+                    className="border border-gray-300 rounded-card px-2.5 py-1.5 text-xs"
+                  >
+                    {catalog.helmet_types.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.name}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    value={newUnitSize}
+                    onChange={(e) => setNewUnitSize(e.target.value)}
+                    className="border border-gray-300 rounded-card px-2.5 py-1.5 text-xs"
+                  >
+                    {['S', 'M', 'L', 'XL'].map((s) => (
+                      <option key={s} value={s}>
+                        {s}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    type="text"
+                    placeholder="Brand"
+                    value={newUnitBrand}
+                    onChange={(e) => setNewUnitBrand(e.target.value)}
+                    className="w-20 border border-gray-300 rounded-card px-2.5 py-1.5 text-xs"
+                  />
+                  <button
+                    type="submit"
+                    className="bg-[#FF6B00] hover:bg-orange-600 text-white font-heading font-bold text-xs px-3.5 py-1.5 rounded-card flex items-center gap-1"
+                  >
+                    <Plus className="w-3.5 h-3.5" /> Add Helmet
+                  </button>
+                </form>
+              )}
+            </div>
+
+            {/* Printable QR Label Modal */}
+            {printLabelUnit && (
+              <div className="bg-white border-2 border-[#1F2328] rounded-card p-6 shadow-lg flex items-center justify-between max-w-md">
+                <div className="flex items-center gap-4">
+                  <QRCodeSVG value={printLabelUnit.code} size={96} />
+                  <div>
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-[#FF6B00]">
+                      HelmetHub Official QR Label
+                    </div>
+                    <div className="font-mono font-extrabold text-2xl text-[#1F2328]">
+                      {printLabelUnit.code}
+                    </div>
+                    <div className="text-xs text-gray-600">
+                      {printLabelUnit.type_name} · Size {printLabelUnit.size} · {printLabelUnit.brand}
+                    </div>
+                  </div>
+                </div>
+                <div className="flex flex-col gap-2 no-print">
+                  <button
+                    onClick={() => window.print()}
+                    className="bg-[#1F2328] text-white text-xs font-bold px-3 py-1.5 rounded flex items-center gap-1"
+                  >
+                    <Printer className="w-3.5 h-3.5" /> Print
+                  </button>
+                  <button
+                    onClick={() => setPrintLabelUnit(null)}
+                    className="text-xs text-gray-500 hover:text-gray-800"
+                  >
+                    Close
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Units Table */}
+            <div className="bg-white rounded-card border border-gray-200 shadow-sm overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs sm:text-sm">
+                <thead>
+                  <tr className="bg-gray-50 border-b border-gray-200 text-gray-600 font-heading text-xs uppercase">
+                    <th className="py-3 px-4">QR</th>
+                    <th className="py-3 px-4">Code</th>
+                    <th className="py-3 px-4">Type</th>
+                    <th className="py-3 px-4">Brand & Color</th>
+                    <th className="py-3 px-4">Size</th>
+                    <th className="py-3 px-4">Status</th>
+                    <th className="py-3 px-4">Last Rented</th>
+                    <th className="py-3 px-4 text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-gray-100">
+                  {units
+                    .filter((u) => (!unitFilterType || String(u.helmet_type_id) === String(unitFilterType)))
+                    .filter((u) => (!unitFilterSize || u.size === unitFilterSize))
+                    .filter((u) => (!unitFilterStatus || u.status === unitFilterStatus))
+                    .slice(0, unitShowCount)
+                    .map((u) => (
+                      <tr key={u.id} className="hover:bg-gray-50/80">
+                        <td className="py-2.5 px-4">
+                          <QRCodeSVG value={u.code} size={38} />
+                        </td>
+                        <td className="py-2.5 px-4 font-mono font-bold text-[#1F2328]">{u.code}</td>
+                        <td className="py-2.5 px-4 font-semibold">{u.type_name}</td>
+                        <td className="py-2.5 px-4 text-gray-600">
+                          {u.brand} · {u.color}
+                        </td>
+                        <td className="py-2.5 px-4">
+                          <span className="font-heading font-bold bg-gray-100 px-2 py-0.5 rounded">
+                            {u.size}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-4">
+                          <StatusBadge status={u.status} />
+                        </td>
+                        <td className="py-2.5 px-4 text-xs text-gray-500">
+                          {u.last_rented ? formatDateTime(u.last_rented) : 'Never'}
+                        </td>
+                        <td className="py-2.5 px-4 text-right space-x-1.5 whitespace-nowrap">
+                          {canEdit && u.status === 'sanitizing' && (
+                            <button
+                              onClick={() => handleUnitStatus(u.id, 'available')}
+                              className="bg-[#2E7D32] hover:bg-emerald-700 text-white text-xs font-bold px-2.5 py-1 rounded"
+                            >
+                              ✓ Mark Sanitized
+                            </button>
+                          )}
+                          {canEdit && u.status === 'maintenance' && (
+                            <button
+                              onClick={() => handleUnitStatus(u.id, 'available')}
+                              className="bg-[#2E7D32] hover:bg-emerald-700 text-white text-xs font-bold px-2.5 py-1 rounded"
+                            >
+                              ✓ Repaired (Available)
+                            </button>
+                          )}
+                          {canEdit && u.status === 'available' && (
+                            <>
+                              <button
+                                onClick={() => handleUnitStatus(u.id, 'sanitizing')}
+                                className="bg-amber-100 hover:bg-amber-200 text-amber-900 text-xs font-semibold px-2 py-1 rounded"
+                              >
+                                Sanitizing
+                              </button>
+                              <button
+                                onClick={() => handleUnitStatus(u.id, 'maintenance')}
+                                className="bg-gray-100 hover:bg-gray-200 text-gray-700 text-xs font-semibold px-2 py-1 rounded"
+                              >
+                                Maintenance
+                              </button>
+                            </>
+                          )}
+                          <button
+                            onClick={() => setPrintLabelUnit(u)}
+                            className="border border-gray-300 hover:border-[#1F2328] text-gray-700 text-xs font-semibold px-2 py-1 rounded inline-flex items-center gap-1"
+                          >
+                            <Printer className="w-3 h-3" /> QR Label
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                </tbody>
+              </table>
+              {(() => {
+                const matching = units
+                  .filter((u) => (!unitFilterType || String(u.helmet_type_id) === String(unitFilterType)))
+                  .filter((u) => (!unitFilterSize || u.size === unitFilterSize))
+                  .filter((u) => (!unitFilterStatus || u.status === unitFilterStatus)).length;
+                return (
+                  <div className="flex items-center justify-between gap-3 px-4 py-3 border-t border-gray-100 text-xs text-gray-500">
+                    <span>
+                      Showing {Math.min(unitShowCount, matching)} of {matching} helmets
+                      {matching !== units.length && ` (${units.length} in total)`}
+                    </span>
+                    {matching > unitShowCount && (
+                      <button
+                        onClick={() => setUnitShowCount(unitShowCount + 50)}
+                        className="border border-gray-300 hover:border-[#1F2328] text-gray-700 font-semibold px-3 py-1 rounded"
+                      >
+                        Show 50 more
+                      </button>
+                    )}
+                  </div>
+                );
+              })()}
+            </div>
+          </div>
+        )}
+
+        {/* =============================================================== */}
+        {/* 5. ALL BOOKINGS LIST & TIMELINE */}
+        {/* =============================================================== */}
+        {section === 'bookings' && (
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="font-heading font-extrabold text-2xl text-[#1F2328]">All Bookings</h2>
+              <div className="flex flex-wrap gap-1.5">
+                {['', 'pending', 'confirmed', 'active', 'overdue', 'completed', 'cancelled', 'no_show'].map((st) => (
+                  <button
+                    key={st}
+                    onClick={() => setStatusFilter(st)}
+                    className={`px-3 py-1 rounded-full text-xs font-semibold border ${
+                      statusFilter === st
+                        ? 'bg-[#1F2328] text-white border-[#1F2328]'
+                        : 'bg-white text-gray-600 border-gray-300'
+                    }`}
+                  >
+                    {st ? st.toUpperCase() : 'ALL'}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="bg-white rounded-card border border-gray-200 shadow-sm overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs sm:text-sm">
+                <thead>
+                  <tr className="bg-gray-50 border-b border-gray-200 text-gray-600 font-heading text-xs uppercase">
+                    <th className="py-3 px-4">Booking No</th>
+                    <th className="py-3 px-4">Customer</th>
+                    <th className="py-3 px-4">Helmets & Units</th>
+                    <th className="py-3 px-4">Window</th>
+                    <th className="py-3 px-4">Rental + Extras</th>
+                    <th className="py-3 px-4">Deposit</th>
+                    <th className="py-3 px-4">Status</th>
+                    <th className="py-3 px-4 text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-gray-100">
+                  {bookings.map((b) => (
+                    <tr key={b.id} className="hover:bg-gray-50">
+                      <td className="py-3 px-4 font-mono font-bold text-[#1F2328]">{b.booking_no}</td>
+                      <td className="py-3 px-4">
+                        <div className="font-semibold text-[#1F2328]">{b.customer_name}</div>
+                        <div className="text-xs text-gray-500">{b.customer_phone}</div>
+                      </td>
+                      <td className="py-3 px-4">
+                        {b.helmets?.map((h) => (
+                          <div key={h.id} className="text-xs">
+                            {h.type_name} ({h.size}){' '}
+                            {h.unit_code && (
+                              <span className="font-mono font-bold text-[#FF6B00]">[{h.unit_code}]</span>
+                            )}
+                          </div>
+                        ))}
+                      </td>
+                      <td className="py-3 px-4 text-xs">
+                        <div>Pick-up: {formatDateTime(b.pickup_at)}</div>
+                        <div className="text-gray-500">Due: {formatDateTime(b.due_at)} ({b.hours}h)</div>
+                      </td>
+                      <td className="py-3 px-4 font-semibold">
+                        {formatPHP(Number(b.rental_total) + Number(b.extras_total))}
+                        <div className="text-[10px] text-gray-500 uppercase">
+                          {b.payment_method} · {b.payment_status}
+                        </div>
+                      </td>
+                      <td className="py-3 px-4 text-xs">
+                        {b.deposit_type === 'cash' ? (
+                          <span>Cash {formatPHP(b.deposit_total)}</span>
+                        ) : (
+                          <span>ID ({b.id_last4})</span>
+                        )}
+                        {b.deposit_refund !== null && (
+                          <div className="text-emerald-700 font-bold">Refund: {formatPHP(b.deposit_refund)}</div>
+                        )}
+                      </td>
+                      <td className="py-3 px-4">
+                        <StatusBadge status={b.status} />
+                      </td>
+                      <td className="py-3 px-4 text-right space-x-1.5 whitespace-nowrap">
+                        {isOwner && <span className="text-xs text-gray-400">View only</span>}
+                        {canEdit && b.status === 'pending' && (
+                          <button
+                            onClick={() => handleConfirmBooking(b)}
+                            className="bg-blue-600 text-white text-xs font-bold px-2.5 py-1 rounded"
+                          >
+                            Confirm
+                          </button>
+                        )}
+                        {canEdit && ['pending', 'confirmed'].includes(b.status) && (
+                          <>
+                            <button
+                              onClick={() => openBookingForPickup(b)}
+                              className="bg-[#FF6B00] text-white text-xs font-bold px-2.5 py-1 rounded"
+                            >
+                              Pick-up
+                            </button>
+                            <button
+                              onClick={() => handleMarkNoShow(b)}
+                              className="bg-gray-200 text-gray-700 text-xs font-semibold px-2 py-1 rounded"
+                            >
+                              No-Show
+                            </button>
+                          </>
+                        )}
+                        {canEdit && ['active', 'overdue'].includes(b.status) && (
+                          <button
+                            onClick={() => openBookingForReturn(b, false)}
+                            className="bg-[#1F2328] text-white text-xs font-bold px-2.5 py-1 rounded"
+                          >
+                            Return
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {/* =============================================================== */}
+        {/* 6. EXTRAS STOCK MANAGEMENT */}
+        {/* =============================================================== */}
+        {section === 'extras' && (
+          <div className="space-y-4 max-w-3xl">
+            <h2 className="font-heading font-extrabold text-2xl text-[#1F2328]">Extras Inventory & Stock</h2>
+            <div className="bg-white rounded-card border border-gray-200 shadow-sm overflow-hidden">
+              <table className="w-full text-left border-collapse text-sm">
+                <thead>
+                  <tr className="bg-gray-50 border-b border-gray-200 text-gray-600 font-heading text-xs uppercase">
+                    <th className="py-3 px-4">Extra Item</th>
+                    <th className="py-3 px-4">Price / Booking</th>
+                    <th className="py-3 px-4">Lost / Damage Fee</th>
+                    <th className="py-3 px-4">Return Policy</th>
+                    <th className="py-3 px-4">Stock Qty</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-gray-100">
+                  {catalog.extras.map((ex) => (
+                    <tr key={ex.id}>
+                      <td className="py-3 px-4 font-bold text-[#1F2328]">{ex.name}</td>
+                      <td className="py-3 px-4">{formatPHP(ex.price)}</td>
+                      <td className="py-3 px-4">{formatPHP(ex.lost_damage_fee)}</td>
+                      <td className="py-3 px-4 text-xs">
+                        {ex.is_returnable ? (
+                          <span className="text-blue-700 font-semibold">Returned & Checked</span>
+                        ) : (
+                          <span className="text-emerald-700 font-semibold">Customer Keeps (Hygiene)</span>
+                        )}
+                      </td>
+                      <td className="py-3 px-4">
+                        <div className="flex items-center gap-2">
+                          <input
+                            type="number"
+                            defaultValue={ex.stock_qty}
+                            disabled={!canEdit}
+                            onBlur={async (e) => {
+                              if (!canEdit || Number(e.target.value) === Number(ex.stock_qty)) return;
+                              try {
+                                await apiRequest('extras_manage', {
+                                  method: 'POST',
+                                  body: { extra_id: ex.id, stock_qty: Number(e.target.value) },
+                                });
+                                loadAll();
+                                onNotify(`Updated ${ex.name} stock quantity.`, 'success');
+                              } catch (err) {
+                                onNotify(err.message, 'error');
+                              }
+                            }}
+                            className="w-20 border border-gray-300 rounded px-2 py-1 text-sm font-mono disabled:bg-gray-100"
+                          />
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {/* =============================================================== */}
+        {/* 7. ADMIN ONLY: FEES & PRICES (Enforces Role Guard from Checklist) */}
+        {/* =============================================================== */}
+        {section === 'pricing' && (
+          <div className="space-y-6 max-w-3xl">
+            <div className="flex items-center justify-between">
+              <div>
+                <h2 className="font-heading font-extrabold text-2xl text-[#1F2328]">
+                  Helmet Rates, Deposits & Damage Fees
+                </h2>
+                <p className="text-xs text-gray-500">
+                  Staff update prices and fees. The Owner account can view them only.
+                </p>
+              </div>
+              {isOwner && (
+                <span className="bg-blue-100 text-blue-800 px-3 py-1 rounded-full text-xs font-bold flex items-center gap-1">
+                  <Lock className="w-3.5 h-3.5" /> View Only (Owner)
+                </span>
+              )}
+            </div>
+
+            <div className="bg-white rounded-card border border-gray-200 p-5 shadow-sm space-y-4">
+              <h3 className="font-heading font-bold text-base text-[#1F2328]">Helmet Types & Hourly Rates</h3>
+              <div className="space-y-3">
+                {editHelmetTypes.map((ht, idx) => (
+                  <div key={ht.id} className="grid grid-cols-1 sm:grid-cols-4 gap-3 items-center border-b border-gray-100 pb-3">
+                    <div className="font-heading font-bold text-sm text-[#1F2328]">{ht.name}</div>
+                    <div>
+                      <label className="block text-[10px] text-gray-500 uppercase">Rate / Hour (PHP)</label>
+                      <input
+                        type="number"
+                        disabled={!canEdit}
+                        value={ht.hourly_rate}
+                        onChange={(e) => {
+                          const next = [...editHelmetTypes];
+                          next[idx].hourly_rate = e.target.value;
+                          setEditHelmetTypes(next);
+                        }}
+                        className="w-full border border-gray-300 rounded px-2.5 py-1.5 text-sm disabled:bg-gray-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] text-gray-500 uppercase">Cash Deposit (PHP)</label>
+                      <input
+                        type="number"
+                        disabled={!canEdit}
+                        value={ht.deposit_amount}
+                        onChange={(e) => {
+                          const next = [...editHelmetTypes];
+                          next[idx].deposit_amount = e.target.value;
+                          setEditHelmetTypes(next);
+                        }}
+                        className="w-full border border-gray-300 rounded px-2.5 py-1.5 text-sm disabled:bg-gray-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] text-gray-500 uppercase">Lost Helmet Fee (PHP)</label>
+                      <input
+                        type="number"
+                        disabled={!canEdit}
+                        value={ht.lost_fee}
+                        onChange={(e) => {
+                          const next = [...editHelmetTypes];
+                          next[idx].lost_fee = e.target.value;
+                          setEditHelmetTypes(next);
+                        }}
+                        className="w-full border border-gray-300 rounded px-2.5 py-1.5 text-sm disabled:bg-gray-100"
+                      />
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <h3 className="font-heading font-bold text-base text-[#1F2328] pt-2">Damage Fee Schedule</h3>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                {editDamageTypes.map((dt, idx) => (
+                  <div key={dt.id} className="flex items-center justify-between bg-gray-50 p-3 rounded-lg border border-gray-200">
+                    <span className="font-semibold text-sm">{dt.name}</span>
+                    <input
+                      type="number"
+                      disabled={!canEdit}
+                      value={dt.fee}
+                      onChange={(e) => {
+                        const next = [...editDamageTypes];
+                        next[idx].fee = e.target.value;
+                        setEditDamageTypes(next);
+                      }}
+                      className="w-28 border border-gray-300 rounded px-2.5 py-1 text-sm disabled:bg-gray-100"
+                    />
+                  </div>
+                ))}
+              </div>
+
+              {canEdit && (
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    await apiRequest('pricing_manage', {
+                      method: 'POST',
+                      body: {
+                        helmet_types: editHelmetTypes,
+                        damage_types: editDamageTypes,
+                      },
+                    });
+                    loadAll();
+                    onNotify('Prices and damage fees saved!', 'success');
+                  } catch (err) {
+                    onNotify(err.message, 'error');
+                  }
+                }}
+                className="bg-[#FF6B00] hover:bg-orange-600 text-white font-heading font-bold text-xs px-5 py-2.5 rounded-card"
+              >
+                Save Prices & Fees
+              </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* =============================================================== */}
+        {/* 8. STAFF ACCOUNTS (one role only: Staff. Only the Owner adds staff) */}
+        {/* =============================================================== */}
+        {section === 'staff' && (
+          <div className="space-y-6 max-w-3xl">
+            <h2 className="font-heading font-extrabold text-2xl text-[#1F2328]">Staff Accounts</h2>
+            <>
+                {isOwner && (
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    try {
+                      await apiRequest('staff_manage', {
+                        method: 'POST',
+                        body: newStaff,
+                      });
+                      setNewStaff({ full_name: '', email: '', phone: '', password: '' });
+                      loadAll();
+                      onNotify('Staff account created!', 'success');
+                    } catch (err) {
+                      onNotify(err.message, 'error');
+                    }
+                  }}
+                  className="bg-white rounded-card border border-gray-200 p-5 shadow-sm grid grid-cols-1 sm:grid-cols-5 gap-3 items-end"
+                >
+                  <div>
+                    <label className="block text-xs font-semibold text-gray-600 mb-1">Full Name</label>
+                    <input
+                      type="text"
+                      required
+                      value={newStaff.full_name}
+                      onChange={(e) => setNewStaff({ ...newStaff, full_name: e.target.value })}
+                      className="w-full border border-gray-300 rounded px-2.5 py-1.5 text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-gray-600 mb-1">Email</label>
+                    <input
+                      type="email"
+                      required
+                      value={newStaff.email}
+                      onChange={(e) => setNewStaff({ ...newStaff, email: e.target.value })}
+                      className="w-full border border-gray-300 rounded px-2.5 py-1.5 text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-gray-600 mb-1">Phone</label>
+                    <input
+                      type="text"
+                      required
+                      value={newStaff.phone}
+                      onChange={(e) => setNewStaff({ ...newStaff, phone: e.target.value })}
+                      className="w-full border border-gray-300 rounded px-2.5 py-1.5 text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-gray-600 mb-1">Password (min 8)</label>
+                    <input
+                      type="password"
+                      required
+                      minLength={8}
+                      autoComplete="new-password"
+                      value={newStaff.password}
+                      onChange={(e) => setNewStaff({ ...newStaff, password: e.target.value })}
+                      className="w-full border border-gray-300 rounded px-2.5 py-1.5 text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-gray-600 mb-1">Role</label>
+                    <div className="w-full border border-gray-200 bg-gray-100 rounded px-2.5 py-1.5 text-xs font-bold text-[#FF6B00]">
+                      STAFF
+                    </div>
+                  </div>
+                  <button
+                    type="submit"
+                    className="bg-[#FF6B00] text-white font-heading font-bold text-xs py-2 px-4 rounded-card"
+                  >
+                    + Add Staff
+                  </button>
+                </form>
+                )}
+
+                <div className="bg-white rounded-card border border-gray-200 shadow-sm overflow-hidden">
+                  <table className="w-full text-left border-collapse text-sm">
+                    <thead>
+                      <tr className="bg-gray-50 border-b border-gray-200 text-xs uppercase text-gray-600 font-heading">
+                        <th className="py-3 px-4">Name</th>
+                        <th className="py-3 px-4">Email</th>
+                        <th className="py-3 px-4">Phone</th>
+                        <th className="py-3 px-4">Role</th>
+                        <th className="py-3 px-4">Status</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-gray-100">
+                      {staffList.map((st) => (
+                        <tr key={st.id}>
+                          <td className="py-3 px-4 font-bold">{st.full_name}</td>
+                          <td className="py-3 px-4 text-gray-600">{st.email}</td>
+                          <td className="py-3 px-4">{st.phone}</td>
+                          <td className="py-3 px-4 uppercase font-bold text-xs text-[#FF6B00]">Staff</td>
+                          <td className="py-3 px-4">
+                            {Number(st.is_active) === 1 ? (
+                              <span className="text-xs font-semibold text-emerald-700">Active</span>
+                            ) : (
+                              <span className="text-xs font-semibold text-gray-500">Inactive</span>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+            </>
+          </div>
+        )}
+
+        {/* =============================================================== */}
+        {/* 9. SHOP SETTINGS */}
+        {/* =============================================================== */}
+        {section === 'settings' && (
+          <div className="space-y-4 max-w-2xl">
+            <h2 className="font-heading font-extrabold text-2xl text-[#1F2328]">Shop Rules & Settings</h2>
+            <div className="bg-white rounded-card border border-gray-200 p-5 shadow-sm space-y-4">
+              {[
+                { key: 'late_fee_per_hour', label: 'Late Return Fee per Helmet per Hour (PHP)' },
+                { key: 'grace_minutes', label: 'Grace Period After Due Time (Minutes)' },
+                { key: 'min_hours', label: 'Minimum Booking Hours' },
+                { key: 'no_show_minutes', label: 'No-Show Cancellation Threshold (Minutes)' },
+                { key: 'open_time', label: 'Shop Opening Time' },
+                { key: 'close_time', label: 'Shop Closing Time' },
+                { key: 'gcash_number', label: 'Shop Official GCash Number' },
+              ].map((item) => (
+                <div key={item.key} className="flex items-center justify-between border-b border-gray-100 pb-3">
+                  <label className="text-sm font-semibold text-gray-700">{item.label}</label>
+                  <input
+                    type="text"
+                    disabled={!canEdit}
+                    value={editSettings[item.key] || ''}
+                    onChange={(e) => setEditSettings({ ...editSettings, [item.key]: e.target.value })}
+                    className="w-44 border border-gray-300 rounded px-3 py-1.5 text-sm font-mono disabled:bg-gray-100"
+                  />
+                </div>
+              ))}
+              {canEdit && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await apiRequest('settings_manage', {
+                      method: 'POST',
+                      body: { settings: editSettings },
+                    });
+                    loadAll();
+                    onNotify('Shop settings updated!', 'success');
+                  }}
+                  className="bg-[#FF6B00] text-white font-heading font-bold text-xs px-5 py-2.5 rounded-card"
+                >
+                  Save Settings
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* =============================================================== */}
+        {/* 10. REPORTS & CUSTOMER RATINGS */}
+        {/* =============================================================== */}
+        {section === 'reports' && (
+          <div className="space-y-6">
+            <h2 className="font-heading font-extrabold text-2xl text-[#1F2328]">
+              Financial, Fee & Rating Reports
+            </h2>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+              <div className="bg-white rounded-card border border-gray-200 p-5 shadow-sm space-y-3">
+                <h3 className="font-heading font-bold text-base text-[#1F2328]">Itemized Charges Breakdown</h3>
+                {statsData.charges_breakdown?.length === 0 ? (
+                  <p className="text-xs text-gray-500">No late or damage charges recorded yet.</p>
+                ) : (
+                  <div className="divide-y divide-gray-100 text-sm">
+                    {statsData.charges_breakdown?.map((c, i) => (
+                      <div key={i} className="py-2 flex justify-between">
+                        <span className="uppercase font-semibold text-gray-700">
+                          {c.charge_type} ({c.count}x)
+                        </span>
+                        <span className="font-bold text-[#FF6B00]">{formatPHP(c.total)}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="bg-white rounded-card border border-gray-200 p-5 shadow-sm space-y-3">
+                <h3 className="font-heading font-bold text-base text-[#1F2328]">Recent Customer Ratings</h3>
+                {statsData.feedback?.length === 0 ? (
+                  <p className="text-xs text-gray-500">No customer ratings submitted yet.</p>
+                ) : (
+                  <div className="space-y-2.5">
+                    {statsData.feedback?.map((f) => (
+                      <div key={f.id} className="bg-gray-50 p-3 rounded-lg border border-gray-200 text-xs">
+                        <div className="flex justify-between font-bold text-[#1F2328]">
+                          <span>
+                            {f.customer_name} ({f.booking_no})
+                          </span>
+                          <span className="text-[#F9A825]">{'★'.repeat(Number(f.rating))}</span>
+                        </div>
+                        <p className="text-gray-600 mt-1">{f.comment}</p>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+      </main>
+    </div>
+  );
+}

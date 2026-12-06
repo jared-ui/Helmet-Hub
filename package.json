@@ -1,0 +1,13 @@
+{
+  "name": "helmethub-root",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "node dev.mjs",
+    "frontend": "npm --prefix frontend run dev",
+    "backend": "C:\\xampp\\php\\php.exe -S 127.0.0.1:8000 -t backend backend/index.php",
+    "build": "npm --prefix frontend run build",
+    "install-all": "npm --prefix frontend install"
+  }
+}
