@@ -44,7 +44,15 @@ function getDB(): PDO {
     $user = getenv('DB_USER') ?: 'root';
     $pass = getenv('DB_PASS') ?: '';
 
+    // If MySQL was found to be OFF in the last 20 seconds, skip straight to SQLite.
+    // (On Windows a refused connection takes ~2 s, which made every page load slowly.)
+    $downFlag = __DIR__ . '/storage/.mysql_down';
+    $mysqlRecentlyDown = is_file($downFlag) && (time() - (int)@file_get_contents($downFlag)) < 20;
+
     try {
+        if ($mysqlRecentlyDown) {
+            throw new RuntimeException('MySQL was unreachable a moment ago; using SQLite.');
+        }
         // Attempt MySQL connection (and auto-create database if MySQL is running)
         $dsnRoot = "mysql:host={$host};port={$port};charset=utf8mb4";
         $rootPdo = new PDO($dsnRoot, $user, $pass, [
@@ -68,8 +76,14 @@ function getDB(): PDO {
             PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
         ]);
         ensureUserProfileColumns($pdo);
+        if (is_file($downFlag)) @unlink($downFlag);
         return $pdo;
     } catch (Throwable $e) {
+        if (!$mysqlRecentlyDown && $e instanceof PDOException) {
+            if (!is_dir(__DIR__ . '/storage')) @mkdir(__DIR__ . '/storage', 0777, true);
+            @file_put_contents($downFlag, (string)time());
+            error_log('HelmetHub: MySQL not reachable (' . $e->getMessage() . '), using SQLite fallback.');
+        }
         // Fallback to local SQLite if MySQL service isn't started yet so the app always works
         $sqlitePath = __DIR__ . '/storage/helmet_rental.sqlite';
         if (!is_dir(__DIR__ . '/storage')) {
@@ -100,6 +114,12 @@ function ensureUserProfileColumns(PDO $pdo): void {
         'middle_initial' => $driver === 'sqlite' ? 'TEXT NULL' : 'VARCHAR(10) NULL',
         'suffix' => $driver === 'sqlite' ? 'TEXT NULL' : 'VARCHAR(20) NULL',
         'gender' => $driver === 'sqlite' ? 'TEXT NULL' : 'VARCHAR(30) NULL',
+        // Sign-in protection: lock for 15 minutes after 5 wrong passwords in a row
+        'failed_logins' => $driver === 'sqlite' ? 'INTEGER NOT NULL DEFAULT 0' : 'INT NOT NULL DEFAULT 0',
+        'locked_until' => $driver === 'sqlite' ? 'TEXT NULL' : 'DATETIME NULL',
+        // Forgot password: one-time reset code that staff give the customer after checking their ID
+        'reset_code_hash' => $driver === 'sqlite' ? 'TEXT NULL' : 'VARCHAR(255) NULL',
+        'reset_expires' => $driver === 'sqlite' ? 'TEXT NULL' : 'DATETIME NULL',
     ];
 
     if ($driver === 'sqlite') {
@@ -366,7 +386,10 @@ function initSqliteSchema(PDO $pdo): void {
           ('no_show_minutes',   '30'),
           ('open_time',         '07:00'),
           ('close_time',        '21:00'),
-          ('gcash_number',      '09170000000');
+          ('gcash_number',      '09170000000'),
+          ('shop_address',      'Normal Road, Baliwasan, Zamboanga City'),
+          ('shop_phone',        '0917 000 0000'),
+          ('shop_facebook',     'facebook.com/HelmetHubPH');
 
         INSERT INTO helmet_units (id, code, helmet_type_id, brand, size, color, status) VALUES
           (1,  'FF-S-01',  1, 'LS2',    'S',  'Matte Black',  'available'),
@@ -573,7 +596,10 @@ function getSettings(PDO $pdo): array {
         'no_show_minutes' => '30',
         'open_time' => '07:00',
         'close_time' => '21:00',
-        'gcash_number' => '09170000000'
+        'gcash_number' => '09170000000',
+        'shop_address' => 'Normal Road, Baliwasan, Zamboanga City',
+        'shop_phone' => '0917 000 0000',
+        'shop_facebook' => 'facebook.com/HelmetHubPH'
     ];
     foreach ($rows as $r) {
         $settings[$r['setting_key']] = $r['setting_value'];

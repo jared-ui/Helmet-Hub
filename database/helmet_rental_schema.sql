@@ -23,6 +23,10 @@ CREATE TABLE users (
   role                ENUM('admin','staff','customer') NOT NULL DEFAULT 'customer',
   privacy_consent_at  DATETIME NULL,
   is_active           TINYINT(1) NOT NULL DEFAULT 1,
+  failed_logins       INT NOT NULL DEFAULT 0,               -- wrong passwords in a row
+  locked_until        DATETIME NULL,                        -- sign-in locked after 5 wrong passwords
+  reset_code_hash     VARCHAR(255) NULL,                    -- one-time reset code from staff (hashed)
+  reset_expires       DATETIME NULL,
   created_at          TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -252,7 +256,10 @@ INSERT INTO settings (setting_key, setting_value) VALUES
   ('no_show_minutes',   '30'),
   ('open_time',         '07:00'),
   ('close_time',        '21:00'),
-  ('gcash_number',      '09170000000');
+  ('gcash_number',      '09170000000'),
+  ('shop_address',      'Normal Road, Baliwasan, Zamboanga City'),  -- shown on the website (edit in Shop Settings)
+  ('shop_phone',        '0917 000 0000'),
+  ('shop_facebook',     'facebook.com/HelmetHubPH');
 
 -- 16 hand-made helmet units (the demo bookings use these), topped up to 100 per size below
 INSERT INTO helmet_units (id, code, helmet_type_id, brand, size, color, status) VALUES

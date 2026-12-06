@@ -132,9 +132,10 @@ try {
     // done by Staff. Enforced here on the server, so it cannot be bypassed from the browser.
     $viewer = currentUser($pdo);
     if ($viewer && $viewer['role'] === 'admin') {
-        $ownerCanView = ['catalog', 'me', 'bookings', 'booking', 'units', 'extras_manage',
+        $ownerCanView = ['catalog', 'me', 'bookings', 'booking', 'units', 'extras_manage', 'customers', 'public_reviews',
                          'staff_manage', 'settings_manage', 'dashboard_stats', 'notifications'];
-        $ownerCanPost = ['login', 'logout', 'notifications'];   // sign in/out, mark own notifications read
+        // sign in/out, mark own notifications read, and update the owner's own profile / password
+        $ownerCanPost = ['login', 'logout', 'notifications', 'update_profile', 'change_password'];
         // The one thing the Owner does: add new staff accounts
         $ownerAddsStaff = $action === 'staff_manage' && ($body['sub_action'] ?? 'create') === 'create';
         $allowed = $method === 'GET' ? in_array($action, array_merge($ownerCanView, $ownerCanPost), true)
@@ -213,15 +214,32 @@ try {
             $stmt->execute([$email]);
             $user = $stmt->fetch();
 
+            // Locked after too many wrong passwords?
+            if ($user && !empty($user['locked_until']) && strtotime($user['locked_until']) > time()) {
+                $mins = (int)ceil((strtotime($user['locked_until']) - time()) / 60);
+                jsonResponse(['error' => "Too many wrong passwords. Sign-in is locked for {$mins} more minute(s), or ask staff to reset your password."], 429);
+            }
+
             // Only the stored bcrypt hash is accepted — no hardcoded passwords
             if (!$user || !password_verify($password, $user['password_hash'])) {
+                if ($user) {
+                    // 5 wrong passwords in a row -> lock this account for 15 minutes
+                    $fails = (int)($user['failed_logins'] ?? 0) + 1;
+                    $lockUntil = $fails >= 5 ? date('Y-m-d H:i:s', time() + 15 * 60) : null;
+                    $pdo->prepare("UPDATE users SET failed_logins = ?, locked_until = ? WHERE id = ?")
+                        ->execute([$fails >= 5 ? 0 : $fails, $lockUntil, $user['id']]);
+                    if ($lockUntil) {
+                        jsonResponse(['error' => 'Too many wrong passwords. Sign-in is locked for 15 minutes.'], 429);
+                    }
+                }
                 jsonResponse(['error' => 'Email or password is incorrect.'], 401);
             }
 
+            $pdo->prepare("UPDATE users SET failed_logins = 0, locked_until = NULL WHERE id = ?")->execute([$user['id']]);
             session_regenerate_id(true);           // prevent session fixation
             $_SESSION['user_id'] = (int)$user['id'];
 
-            unset($user['password_hash']);
+            unset($user['password_hash'], $user['reset_code_hash'], $user['reset_expires'], $user['failed_logins'], $user['locked_until']);
             jsonResponse(['user' => $user]);
             break;
         }
@@ -239,6 +257,142 @@ try {
             }
             session_destroy();
             jsonResponse(['message' => 'Signed out.']);
+            break;
+        }
+
+        // -----------------------------------------------------------------
+        // ACCOUNT: edit profile, change password, forgot password (reset code)
+        // -----------------------------------------------------------------
+        case 'update_profile': {
+            $me = requireLogin($pdo);
+            if ($method !== 'POST') jsonResponse(['error' => 'Use POST.'], 405);
+            $name = trim($body['full_name'] ?? '');
+            $email = strtolower(trim($body['email'] ?? ''));
+            $phone = preg_replace('/[^\d+]/', '', $body['phone'] ?? '');
+            if (mb_strlen($name) < 2 || mb_strlen($name) > 150) jsonResponse(['error' => 'Enter your full name.'], 400);
+            if (!filter_var($email, FILTER_VALIDATE_EMAIL)) jsonResponse(['error' => 'Enter a valid email address.'], 400);
+            if (!preg_match('/^(\+63|0)9\d{9}$/', $phone)) jsonResponse(['error' => 'Enter a valid PH mobile number (e.g. 09171234567).'], 400);
+            $dup = $pdo->prepare("SELECT id FROM users WHERE (LOWER(email) = ? OR phone = ?) AND id != ?");
+            $dup->execute([$email, $phone, $me['id']]);
+            if ($dup->fetch()) jsonResponse(['error' => 'Another account already uses that email or phone number.'], 409);
+            $pdo->prepare("UPDATE users SET full_name = ?, email = ?, phone = ? WHERE id = ?")
+                ->execute([$name, $email, $phone, $me['id']]);
+            $stmt = $pdo->prepare("SELECT id, full_name, last_name, first_name, middle_initial, suffix, gender, email, phone, role, privacy_consent_at, is_active, created_at FROM users WHERE id = ?");
+            $stmt->execute([$me['id']]);
+            jsonResponse(['user' => $stmt->fetch(), 'message' => 'Profile updated.']);
+            break;
+        }
+
+        case 'change_password': {
+            $me = requireLogin($pdo);
+            if ($method !== 'POST') jsonResponse(['error' => 'Use POST.'], 405);
+            $current = $body['current_password'] ?? '';
+            $new = $body['new_password'] ?? '';
+            $stmt = $pdo->prepare("SELECT password_hash FROM users WHERE id = ?");
+            $stmt->execute([$me['id']]);
+            if (!password_verify($current, (string)$stmt->fetchColumn())) {
+                jsonResponse(['error' => 'Your current password is incorrect.'], 400);
+            }
+            if (strlen($new) < 8) jsonResponse(['error' => 'New password must be at least 8 characters.'], 400);
+            if ($new === $current) jsonResponse(['error' => 'Choose a new password that is different from the current one.'], 400);
+            $pdo->prepare("UPDATE users SET password_hash = ?, reset_code_hash = NULL, reset_expires = NULL WHERE id = ?")
+                ->execute([password_hash($new, PASSWORD_DEFAULT), $me['id']]);
+            session_regenerate_id(true);
+            jsonResponse(['message' => 'Password changed.']);
+            break;
+        }
+
+        // Forgot password (no email needed): the customer shows a valid ID at the shop or calls,
+        // staff create a one-time 6-digit code (valid 30 minutes), the customer enters it with a new password.
+        case 'reset_code': {
+            $me = requireRole($pdo, ['staff']);
+            if ($method !== 'POST') jsonResponse(['error' => 'Use POST.'], 405);
+            $uid = (int)($body['user_id'] ?? 0);
+            $stmt = $pdo->prepare("SELECT id, full_name, email, role FROM users WHERE id = ? AND is_active = 1");
+            $stmt->execute([$uid]);
+            $target = $stmt->fetch();
+            if (!$target || $target['role'] === 'admin') jsonResponse(['error' => 'Account not found.'], 404);
+            $code = (string)random_int(100000, 999999);
+            $expires = date('Y-m-d H:i:s', time() + 30 * 60);
+            $pdo->prepare("UPDATE users SET reset_code_hash = ?, reset_expires = ?, failed_logins = 0, locked_until = NULL WHERE id = ?")
+                ->execute([password_hash($code, PASSWORD_DEFAULT), $expires, $uid]);
+            jsonResponse([
+                'code' => $code,
+                'expires_at' => $expires,
+                'message' => "Give this code to {$target['full_name']} only after checking a valid ID. It works once, for 30 minutes.",
+            ]);
+            break;
+        }
+
+        case 'reset_password': {
+            if ($method !== 'POST') jsonResponse(['error' => 'Use POST.'], 405);
+            $email = strtolower(trim($body['email'] ?? ''));
+            $code = preg_replace('/\D/', '', $body['code'] ?? '');
+            $new = $body['new_password'] ?? '';
+            if (strlen($new) < 8) jsonResponse(['error' => 'New password must be at least 8 characters.'], 400);
+            $stmt = $pdo->prepare("SELECT id, reset_code_hash, reset_expires, failed_logins FROM users WHERE LOWER(email) = ? AND is_active = 1");
+            $stmt->execute([$email]);
+            $u = $stmt->fetch();
+            $valid = $u && $u['reset_code_hash'] && strtotime((string)$u['reset_expires']) > time()
+                && password_verify($code, $u['reset_code_hash']);
+            if (!$valid) {
+                if ($u && $u['reset_code_hash']) {
+                    // 5 wrong codes -> the code is cancelled; staff must create a new one
+                    $fails = (int)$u['failed_logins'] + 1;
+                    if ($fails >= 5) {
+                        $pdo->prepare("UPDATE users SET reset_code_hash = NULL, reset_expires = NULL, failed_logins = 0 WHERE id = ?")->execute([$u['id']]);
+                    } else {
+                        $pdo->prepare("UPDATE users SET failed_logins = ? WHERE id = ?")->execute([$fails, $u['id']]);
+                    }
+                }
+                jsonResponse(['error' => 'The email or reset code is wrong, or the code has expired. Ask staff for a new code.'], 400);
+            }
+            $pdo->prepare("UPDATE users SET password_hash = ?, reset_code_hash = NULL, reset_expires = NULL, failed_logins = 0, locked_until = NULL WHERE id = ?")
+                ->execute([password_hash($new, PASSWORD_DEFAULT), $u['id']]);
+            jsonResponse(['message' => 'Password reset. You can sign in with your new password now.']);
+            break;
+        }
+
+        // Customer list for the counter (staff + owner view): find a customer, see their bookings count
+        case 'customers': {
+            requireRole($pdo, ['staff', 'admin']);
+            $q = '%' . strtolower(trim($_GET['search'] ?? '')) . '%';
+            $stmt = $pdo->prepare("
+                SELECT u.id, u.full_name, u.email, u.phone, u.is_active, u.created_at, u.locked_until,
+                       (SELECT COUNT(*) FROM bookings b WHERE b.customer_id = u.id) AS bookings_count,
+                       (SELECT COALESCE(SUM(b.rental_total + b.extras_total + b.fees_total), 0) FROM bookings b
+                         WHERE b.customer_id = u.id AND b.status NOT IN ('cancelled', 'no_show', 'pending')) AS total_spent,
+                       (SELECT MAX(b.pickup_at) FROM bookings b WHERE b.customer_id = u.id) AS last_booking
+                FROM users u
+                WHERE u.role = 'customer' AND (LOWER(u.full_name) LIKE ? OR LOWER(u.email) LIKE ? OR u.phone LIKE ?)
+                ORDER BY u.id DESC
+                LIMIT 200
+            ");
+            $stmt->execute([$q, $q, $q]);
+            jsonResponse(['customers' => $stmt->fetchAll()]);
+            break;
+        }
+
+        // Public: recent customer ratings for the homepage ("What riders say")
+        case 'public_reviews': {
+            $rows = $pdo->query("
+                SELECT f.rating, f.comment, f.created_at, u.full_name
+                FROM feedback f JOIN users u ON u.id = f.customer_id
+                ORDER BY f.id DESC
+                LIMIT 6
+            ")->fetchAll();
+            $avg = $pdo->query("SELECT AVG(rating) AS avg_rating, COUNT(*) AS total FROM feedback")->fetch();
+            $reviews = array_map(function ($r) {
+                // Privacy: show first name + last initial only (e.g. "Rosa D.")
+                $parts = preg_split('/\s+/', trim($r['full_name']));
+                $display = $parts[0] . (count($parts) > 1 ? ' ' . mb_strtoupper(mb_substr(end($parts), 0, 1)) . '.' : '');
+                return ['rating' => (int)$r['rating'], 'comment' => $r['comment'], 'created_at' => $r['created_at'], 'name' => $display];
+            }, $rows);
+            jsonResponse([
+                'reviews' => $reviews,
+                'average' => $avg['total'] ? round((float)$avg['avg_rating'], 1) : null,
+                'total' => (int)$avg['total'],
+            ]);
             break;
         }
 
@@ -361,7 +515,35 @@ try {
                 jsonResponse(['error' => 'Please select at least one helmet and log in.'], 400);
             }
 
-            $pickupTs = strtotime($pickupRaw) ?: strtotime('+30 minutes');
+            // ---- Booking rules (from Shop Settings) ----
+            $shop = getSettings($pdo);
+            $pickupTs = $pickupRaw !== '' ? strtotime($pickupRaw) : false;
+            if (!$pickupTs) {
+                jsonResponse(['error' => 'Please choose a pick-up date and time.'], 400);
+            }
+            if ($pickupTs < time() - 5 * 60) {
+                jsonResponse(['error' => 'That pick-up time has already passed. Please choose a later date or time.'], 400);
+            }
+            if ($pickupTs > strtotime('+60 days')) {
+                jsonResponse(['error' => 'Bookings can be made up to 60 days in advance.'], 400);
+            }
+            $openT = $shop['open_time'] ?? '07:00';
+            $closeT = $shop['close_time'] ?? '21:00';
+            $pickupHm = date('H:i', $pickupTs);
+            if ($pickupHm < $openT || $pickupHm >= $closeT) {
+                jsonResponse(['error' => "Pick-up must be during shop hours ({$openT} – {$closeT})."], 400);
+            }
+            $minHours = max(1, (int)($shop['min_hours'] ?? 1));
+            if (min(array_column($helmetsReq, 'hours')) < $minHours) {
+                jsonResponse(['error' => "The minimum rental is {$minHours} hour(s) per helmet."], 400);
+            }
+            if ($paymentMethod === 'gcash' && $gcashRef === '') {
+                jsonResponse(['error' => 'Enter your GCash reference number.'], 400);
+            }
+            if ($depositType === 'id' && !preg_match('/^\d{4}$/', (string)$idLast4)) {
+                jsonResponse(['error' => 'Enter the last 4 digits of your ID.'], 400);
+            }
+
             $pickupAt = date('Y-m-d H:i:s', $pickupTs);
             $dueAt = date('Y-m-d H:i:s', $pickupTs + ($hours * 3600));
 
@@ -663,6 +845,14 @@ try {
             }
             if (!in_array($b['status'], ['pending', 'confirmed'])) {
                 jsonResponse(['error' => 'Only Pending or Confirmed bookings can be cancelled.'], 400);
+            }
+            if ($isNoShow) {
+                // Shop rule: a customer is a no-show only after pick-up time + no_show_minutes (default 30)
+                $noShowMins = (int)(getSettings($pdo)['no_show_minutes'] ?? 30);
+                $allowedAt = strtotime($b['pickup_at']) + $noShowMins * 60;
+                if (time() < $allowedAt) {
+                    jsonResponse(['error' => "Too early to mark a no-show. Wait until " . date('M j, g:i A', $allowedAt) . " ({$noShowMins} mins after pick-up time)."], 400);
+                }
             }
 
             $newStatus = $isNoShow ? 'no_show' : 'cancelled';
@@ -1272,6 +1462,7 @@ try {
             if (!empty($body['damage_types'])) {
                 $stmtDT = $pdo->prepare("UPDATE damage_types SET fee = ? WHERE id = ?");
                 foreach ($body['damage_types'] as $dt) {
+                    if ((float)$dt['fee'] < 0) jsonResponse(['error' => 'Damage fees cannot be negative.'], 400);
                     $stmtDT->execute([(float)$dt['fee'], (int)$dt['id']]);
                 }
             }
@@ -1326,12 +1517,39 @@ try {
         case 'settings_manage': {
             $me = requireRole($pdo, ['staff', 'admin']);
             if ($method === 'POST') {
-                $allowedKeys = ['late_fee_per_hour', 'grace_minutes', 'min_hours', 'no_show_minutes', 'open_time', 'close_time', 'gcash_number'];
+                $allowedKeys = ['late_fee_per_hour', 'grace_minutes', 'min_hours', 'no_show_minutes', 'open_time', 'close_time', 'gcash_number',
+                                'shop_address', 'shop_phone', 'shop_facebook'];
+                foreach (['shop_address', 'shop_phone', 'gcash_number'] as $k) {
+                    if (array_key_exists($k, $body['settings'] ?? []) && trim((string)$body['settings'][$k]) === '') {
+                        jsonResponse(['error' => 'Shop address, phone and GCash number cannot be empty.'], 400);
+                    }
+                }
                 $updates = is_array($body['settings'] ?? null) ? $body['settings'] : [];
+                // Validate before saving
+                $limits = ['late_fee_per_hour' => [0, 10000], 'grace_minutes' => [0, 240], 'min_hours' => [1, 24], 'no_show_minutes' => [0, 600]];
+                foreach ($limits as $k => [$lo, $hi]) {
+                    if (array_key_exists($k, $updates)) {
+                        $v = trim((string)$updates[$k]);
+                        if (!is_numeric($v) || (float)$v < $lo || (float)$v > $hi) {
+                            jsonResponse(['error' => "Invalid value for {$k}: enter a number from {$lo} to {$hi}."], 400);
+                        }
+                    }
+                }
+                $current = getSettings($pdo);
+                foreach (['open_time', 'close_time'] as $k) {
+                    if (array_key_exists($k, $updates) && !preg_match('/^([01]\d|2[0-3]):[0-5]\d$/', trim((string)$updates[$k]))) {
+                        jsonResponse(['error' => 'Shop hours must look like 07:00 or 21:00 (24-hour time).'], 400);
+                    }
+                }
+                $openT = trim((string)($updates['open_time'] ?? $current['open_time'] ?? '07:00'));
+                $closeT = trim((string)($updates['close_time'] ?? $current['close_time'] ?? '21:00'));
+                if ($openT >= $closeT) {
+                    jsonResponse(['error' => 'Opening time must be before closing time.'], 400);
+                }
                 $stmt = $pdo->prepare("REPLACE INTO settings (setting_key, setting_value) VALUES (?, ?)");
                 foreach ($updates as $k => $v) {
                     if (!in_array($k, $allowedKeys, true)) continue;   // ignore unknown keys
-                    $stmt->execute([$k, mb_substr((string)$v, 0, 255)]);
+                    $stmt->execute([$k, mb_substr(trim((string)$v), 0, 255)]);
                 }
             }
             jsonResponse(['settings' => getSettings($pdo)]);

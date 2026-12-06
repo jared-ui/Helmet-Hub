@@ -4,6 +4,8 @@ import { apiRequest } from './api';
 import CustomerPortal from './components/CustomerPortal';
 import StaffAdminPortal from './components/StaffAdminPortal';
 import { QRCodeSVG, StatusBadge, formatPHP, formatDateTime } from './components/QRCodeSVG';
+import LegalModal from './components/LegalModal';
+import { printReceipt } from './components/receipt';
 
 export default function App() {
   // Visitors start signed out so customers sign in or create an account, and staff/admin sign in with their credentials
@@ -44,6 +46,29 @@ export default function App() {
 
   // Customer Account page bookings
   const [customerBookings, setCustomerBookings] = useState([]);
+
+  // Shop settings (address, phone, fees) for the Terms / Privacy text and receipts
+  const [shopSettings, setShopSettings] = useState({});
+  const [legalDoc, setLegalDoc] = useState(null); // null | "terms" | "privacy"
+  const [agreeSignup, setAgreeSignup] = useState(false);
+
+  // Forgot password (reset code from staff)
+  const [resetEmail, setResetEmail] = useState("");
+  const [resetCode, setResetCode] = useState("");
+  const [resetPass, setResetPass] = useState("");
+  const [resetPass2, setResetPass2] = useState("");
+
+  // Account page: edit profile / change password
+  const [editingProfile, setEditingProfile] = useState(false);
+  const [profileForm, setProfileForm] = useState({ full_name: "", email: "", phone: "" });
+  const [pwForm, setPwForm] = useState({ current: "", next: "", confirm: "" });
+  const [showPwForm, setShowPwForm] = useState(false);
+
+  useEffect(() => {
+    apiRequest("catalog")
+      .then((c) => setShopSettings(c.settings || {}))
+      .catch(() => {});
+  }, []);
 
   const showToast = (message, type = 'info') => {
     setToast({ message, type });
@@ -132,6 +157,11 @@ export default function App() {
           setAuthPending(false);
           return;
         }
+        if (!agreeSignup) {
+          setAuthError('Please agree to the Rental Terms and Privacy Notice.');
+          setAuthPending(false);
+          return;
+        }
         const res = await apiRequest('register', {
           method: 'POST',
           body: {
@@ -160,6 +190,60 @@ export default function App() {
       setAuthError(err.message || 'Authentication failed.');
     } finally {
       setAuthPending(false);
+    }
+  };
+
+  // Forgot password: email + 6-digit code from staff + new password
+  const handleResetPassword = async (e) => {
+    e.preventDefault();
+    setAuthError('');
+    if (resetPass.length < 8) return setAuthError('New password must be at least 8 characters.');
+    if (resetPass !== resetPass2) return setAuthError('The two new passwords do not match.');
+    setAuthPending(true);
+    try {
+      await apiRequest('reset_password', {
+        method: 'POST',
+        body: { email: resetEmail.trim(), code: resetCode.trim(), new_password: resetPass },
+      });
+      setAuthEmail(resetEmail.trim());
+      setResetCode('');
+      setResetPass('');
+      setResetPass2('');
+      setRoute('login');
+      showToast('Password reset! Sign in with your new password.', 'success');
+    } catch (err) {
+      setAuthError(err.message);
+    } finally {
+      setAuthPending(false);
+    }
+  };
+
+  const handleSaveProfile = async (e) => {
+    e.preventDefault();
+    try {
+      const res = await apiRequest('update_profile', { method: 'POST', body: profileForm });
+      saveSessionUser({ ...user, ...res.user });
+      setEditingProfile(false);
+      showToast('Profile updated.', 'success');
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  };
+
+  const handleChangePassword = async (e) => {
+    e.preventDefault();
+    if (pwForm.next.length < 8) return showToast('New password must be at least 8 characters.', 'error');
+    if (pwForm.next !== pwForm.confirm) return showToast('The two new passwords do not match.', 'error');
+    try {
+      await apiRequest('change_password', {
+        method: 'POST',
+        body: { current_password: pwForm.current, new_password: pwForm.next },
+      });
+      setPwForm({ current: '', next: '', confirm: '' });
+      setShowPwForm(false);
+      showToast('Password changed.', 'success');
+    } catch (err) {
+      showToast(err.message, 'error');
     }
   };
 
@@ -334,6 +418,44 @@ export default function App() {
                 />
               </label>
 
+              {!isSignup && (
+                <div className="-mt-2 text-right">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAuthError('');
+                      setResetEmail(authEmail);
+                      setRoute('forgot');
+                    }}
+                    className="text-xs font-bold text-[#ff7a2b] hover:text-[#ff995f]"
+                  >
+                    Forgot password?
+                  </button>
+                </div>
+              )}
+
+              {isSignup && (
+                <label className="flex items-start gap-2.5 text-xs leading-5 text-white/65">
+                  <input
+                    type="checkbox"
+                    checked={agreeSignup}
+                    onChange={(e) => setAgreeSignup(e.target.checked)}
+                    className="mt-0.5 size-4 accent-[#ff6b16]"
+                  />
+                  <span>
+                    I agree to the{' '}
+                    <button type="button" onClick={() => setLegalDoc('terms')} className="font-bold text-[#ff7a2b] underline">
+                      Rental Terms
+                    </button>{' '}
+                    and the{' '}
+                    <button type="button" onClick={() => setLegalDoc('privacy')} className="font-bold text-[#ff7a2b] underline">
+                      Privacy Notice
+                    </button>
+                    .
+                  </span>
+                </label>
+              )}
+
               {authError && (
                 <p
                   className="rounded-xl border border-red-300/20 bg-red-400/10 px-4 py-3 text-sm text-red-100"
@@ -375,6 +497,90 @@ export default function App() {
             Customer accounts are separate from HelmetHub Staff & Admin accounts.
           </p>
         </div>
+        <LegalModal doc={legalDoc} settings={shopSettings} onClose={() => setLegalDoc(null)} />
+      </main>
+    );
+  }
+
+  // =====================================================================
+  // 1b. FORGOT PASSWORD (no email needed: staff give a one-time reset code)
+  // =====================================================================
+  if (route === 'forgot') {
+    const inputCls =
+      'w-full rounded-xl border border-white/15 bg-black/20 px-4 py-3.5 text-sm text-white outline-none transition placeholder:text-white/25 focus:border-[#ff6b16] focus:ring-2 focus:ring-[#ff6b16]/20';
+    const labelCls = 'mb-2 block text-xs font-extrabold uppercase tracking-[0.1em] text-white/60';
+    return (
+      <main className="auth-shell">
+        <div className="auth-grid" aria-hidden="true" />
+        <div className="relative z-10 w-full max-w-md">
+          <button
+            type="button"
+            onClick={() => {
+              setAuthError('');
+              setRoute('login');
+            }}
+            className="mb-8 inline-flex items-center gap-2 text-sm font-bold text-white/65 transition hover:text-white"
+          >
+            <span aria-hidden="true">←</span> Back to sign in
+          </button>
+
+          <div className="rounded-3xl border border-white/10 bg-white/[0.07] p-6 shadow-2xl backdrop-blur-xl sm:p-9">
+            <p className="eyebrow">Forgot password</p>
+            <h1 className="mt-2 text-3xl font-extrabold tracking-tight text-white">Reset your password</h1>
+
+            <ol className="mt-5 space-y-2 rounded-2xl border border-white/10 bg-black/20 p-4 text-sm text-white/70">
+              <li>
+                <b className="text-white">1.</b> Visit the shop{shopSettings.shop_phone ? ` or call ${shopSettings.shop_phone}` : ''} and
+                show a valid ID.
+              </li>
+              <li>
+                <b className="text-white">2.</b> Staff will give you a <b className="text-white">6-digit reset code</b> (valid for 30 minutes).
+              </li>
+              <li>
+                <b className="text-white">3.</b> Enter your email, the code and a new password below.
+              </li>
+            </ol>
+
+            <form onSubmit={handleResetPassword} className="mt-6 space-y-4">
+              <label className="block">
+                <span className={labelCls}>Email</span>
+                <input type="email" required value={resetEmail} onChange={(e) => setResetEmail(e.target.value)} placeholder="you@example.com" className={inputCls} />
+              </label>
+              <label className="block">
+                <span className={labelCls}>Reset code from staff</span>
+                <input
+                  inputMode="numeric"
+                  required
+                  maxLength={6}
+                  value={resetCode}
+                  onChange={(e) => setResetCode(e.target.value.replace(/\D/g, ''))}
+                  placeholder="6-digit code"
+                  className={`${inputCls} font-mono tracking-[0.3em]`}
+                />
+              </label>
+              <label className="block">
+                <span className={labelCls}>New password</span>
+                <input type="password" required minLength={8} autoComplete="new-password" value={resetPass} onChange={(e) => setResetPass(e.target.value)} placeholder="At least 8 characters" className={inputCls} />
+              </label>
+              <label className="block">
+                <span className={labelCls}>Confirm new password</span>
+                <input type="password" required minLength={8} autoComplete="new-password" value={resetPass2} onChange={(e) => setResetPass2(e.target.value)} placeholder="Type it again" className={inputCls} />
+              </label>
+              {authError && (
+                <p className="rounded-xl border border-red-300/20 bg-red-400/10 px-4 py-3 text-sm text-red-100" role="alert">
+                  {authError}
+                </p>
+              )}
+              <button
+                type="submit"
+                disabled={authPending}
+                className="flex w-full items-center justify-center rounded-xl bg-[#ff6b16] py-4 text-sm font-extrabold uppercase tracking-[0.08em] text-white transition hover:bg-[#e95608] disabled:cursor-wait disabled:opacity-65"
+              >
+                {authPending ? 'Please wait…' : 'Reset password'}
+              </button>
+            </form>
+          </div>
+        </div>
       </main>
     );
   }
@@ -387,13 +593,21 @@ export default function App() {
       setRoute('login');
       return null;
     }
-    const activeRentalsCount = customerBookings.filter((b) =>
-      ['pending', 'confirmed', 'active', 'overdue'].includes(b.status)
-    ).length;
+    const openStatuses = ['pending', 'confirmed', 'active', 'overdue'];
+    const activeRentalsCount = customerBookings.filter((b) => openStatuses.includes(b.status)).length;
+    const completedCount = customerBookings.filter((b) => b.status === 'completed').length;
+    const totalSpent = customerBookings
+      .filter((b) => !['cancelled', 'no_show'].includes(b.status))
+      .reduce((s, b) => s + Number(b.rental_total || 0) + Number(b.extras_total || 0) + Number(b.fees_total || 0), 0);
+    const nextBooking = customerBookings
+      .filter((b) => openStatuses.includes(b.status))
+      .sort((a, b) => String(a.pickup_at).localeCompare(String(b.pickup_at)))[0];
+    const hrs = (n) => `${n} ${Number(n) === 1 ? 'hr' : 'hrs'}`;
 
     return (
-      <main className="min-h-screen bg-[#f4f3ef] px-5 py-8 text-[#171815] sm:py-14">
-        <div className="mx-auto max-w-3xl space-y-8">
+      <main className="min-h-screen bg-[#f4f3ef] px-5 py-8 text-[#171815] sm:py-12 lg:px-10">
+        <LegalModal doc={legalDoc} settings={shopSettings} onClose={() => setLegalDoc(null)} />
+        <div className="mx-auto max-w-6xl space-y-8">
           <div className="flex items-center justify-between">
             <button
               onClick={() => setRoute('home')}
@@ -424,86 +638,243 @@ export default function App() {
             </div>
           </div>
 
-          <section className="overflow-hidden rounded-3xl bg-[#1b1d1a] text-white shadow-[0_28px_80px_rgba(20,21,19,0.16)]">
-            <div className="border-b border-white/10 p-6 sm:p-10">
-              <p className="eyebrow">Your customer account</p>
-              <h1 className="mt-2 text-4xl font-extrabold tracking-[-0.055em] sm:text-5xl">
-                Ready to ride, {user.full_name.split(' ')[0]}.
-              </h1>
-              <p className="mt-3 text-sm text-white/50">
-                {user.email} · {user.phone}
-              </p>
-            </div>
-            <div className="grid gap-4 p-6 sm:grid-cols-2 sm:p-10">
-              <div className="rounded-2xl border border-white/10 bg-white/5 p-5">
-                <span className="text-xs font-extrabold uppercase tracking-[0.12em] text-white/35">
-                  Active rentals
-                </span>
-                <strong className="mt-6 block text-3xl">{activeRentalsCount}</strong>
-                <p className="mt-1 text-sm text-white/45">
-                  {activeRentalsCount === 0
-                    ? 'No active rentals right now.'
-                    : 'Show your QR code below at the shop counter.'}
-                </p>
-              </div>
-              <div className="rounded-2xl border border-white/10 bg-white/5 p-5">
-                <span className="text-xs font-extrabold uppercase tracking-[0.12em] text-white/35">
-                  Account status
-                </span>
-                <strong className="mt-6 flex items-center gap-2 text-lg">
-                  <span className="size-2.5 rounded-full bg-emerald-400" /> Active Customer
-                </strong>
-                <p className="mt-2 text-sm text-white/45">Your profile is ready for bookings.</p>
-              </div>
-            </div>
-            <div className="bg-[#ff6b16] p-6 sm:flex sm:items-center sm:justify-between sm:p-8">
-              <div>
-                <strong className="text-xl">Find your next helmet</strong>
-                <p className="mt-1 text-sm text-white/75">Choose a fit and reserve in minutes.</p>
-              </div>
-              <button
-                onClick={() => setRoute('home')}
-                className="mt-5 inline-flex rounded-full bg-white px-5 py-3 text-sm font-extrabold text-[#20211f] sm:mt-0"
-              >
-                Browse helmets
-              </button>
-            </div>
-          </section>
+          <div className="grid gap-6 lg:grid-cols-[1fr_360px]">
+            {/* LEFT: welcome + bookings */}
+            <div className="space-y-6">
+              <section className="overflow-hidden rounded-3xl bg-[#1b1d1a] text-white shadow-[0_28px_80px_rgba(20,21,19,0.16)]">
+                <div className="p-6 sm:p-10">
+                  <p className="eyebrow">Your customer account</p>
+                  <h1 className="mt-2 text-4xl font-extrabold tracking-[-0.055em] sm:text-5xl">
+                    Ready to ride, {user.full_name.split(' ')[0]}.
+                  </h1>
+                  <p className="mt-3 text-sm text-white/50">
+                    {user.email} · {user.phone}
+                  </p>
 
-          {/* Customer's Bookings List on Account Page */}
-          {customerBookings.length > 0 && (
-            <section className="space-y-4">
-              <h2 className="text-2xl font-extrabold">Your Bookings ({customerBookings.length})</h2>
-              <div className="space-y-3">
-                {customerBookings.map((b) => (
-                  <div
-                    key={b.id}
-                    className="flex flex-col sm:flex-row items-center justify-between gap-4 rounded-2xl bg-white p-5 shadow-sm border border-black/8"
-                  >
-                    <div className="space-y-1 text-center sm:text-left">
-                      <div className="flex items-center justify-center sm:justify-start gap-2">
-                        <strong className="text-lg font-extrabold">{b.booking_no}</strong>
-                        <StatusBadge status={b.status} />
+                  {nextBooking ? (
+                    <div className="mt-7 flex flex-col gap-4 rounded-2xl border border-white/10 bg-white/5 p-5 sm:flex-row sm:items-center sm:justify-between">
+                      <div>
+                        <span className="text-[11px] font-extrabold uppercase tracking-[0.14em] text-[#ff8a49]">
+                          Your next ride
+                        </span>
+                        <div className="mt-1 flex items-center gap-2">
+                          <strong className="text-2xl">{nextBooking.booking_no}</strong>
+                          <StatusBadge status={nextBooking.status} />
+                        </div>
+                        <p className="mt-1 text-sm text-white/60">
+                          Pick-up {formatDateTime(nextBooking.pickup_at)} · due {formatDateTime(nextBooking.due_at)}
+                        </p>
+                        <p className="mt-1 text-xs text-white/45">Show this QR code at the shop counter.</p>
                       </div>
-                      <p className="text-xs text-black/55">
-                        Pick-up: {formatDateTime(b.pickup_at)} · Due: {formatDateTime(b.due_at)} ({b.hours} hrs)
-                      </p>
-                      <p className="text-xs font-semibold text-black/75">
-                        {b.helmets?.map((h) => `${h.type_name} (${h.size})`).join(', ')}
-                      </p>
-                      <p className="text-sm font-extrabold text-[#ff6b16]">
-                        Total: {formatPHP(Number(b.rental_total) + Number(b.extras_total))}
-                      </p>
+                      <div className="self-start rounded-xl bg-white p-2 sm:self-auto">
+                        <QRCodeSVG value={nextBooking.booking_no} size={92} />
+                      </div>
                     </div>
-                    <div className="flex flex-col items-center">
-                      <QRCodeSVG value={b.booking_no} size={84} />
-                      <span className="mt-1 font-mono text-[11px] font-bold">{b.booking_no}</span>
+                  ) : (
+                    <div className="mt-7 rounded-2xl border border-dashed border-white/15 p-5 text-sm text-white/55">
+                      No upcoming rides. Reserve a helmet and your QR pass will show up here.
                     </div>
+                  )}
+                </div>
+                <div className="bg-[#ff6b16] p-6 sm:flex sm:items-center sm:justify-between sm:p-8">
+                  <div>
+                    <strong className="text-xl">Find your next helmet</strong>
+                    <p className="mt-1 text-sm text-white/75">Choose a fit and reserve in minutes.</p>
+                  </div>
+                  <button
+                    onClick={() => setRoute('home')}
+                    className="mt-5 inline-flex rounded-full bg-white px-5 py-3 text-sm font-extrabold text-[#20211f] sm:mt-0"
+                  >
+                    Browse helmets
+                  </button>
+                </div>
+              </section>
+
+              {/* Customer's Bookings List on Account Page */}
+              <section className="space-y-4">
+                <h2 className="text-2xl font-extrabold">Your Bookings ({customerBookings.length})</h2>
+                {customerBookings.length === 0 ? (
+                  <div className="rounded-2xl border border-dashed border-black/15 bg-white p-8 text-center text-sm text-black/50">
+                    You have no bookings yet.{' '}
+                    <button onClick={() => setRoute('home')} className="font-bold text-[#ff6b16] hover:underline">
+                      Rent your first helmet →
+                    </button>
+                  </div>
+                ) : (
+                  <div className="grid gap-3 md:grid-cols-2">
+                    {customerBookings.map((b) => (
+                      <div
+                        key={b.id}
+                        className="flex items-start justify-between gap-4 rounded-2xl border border-black/8 bg-white p-5 shadow-sm"
+                      >
+                        <div className="min-w-0 space-y-1">
+                          <div className="flex items-center gap-2">
+                            <strong className="text-lg font-extrabold">{b.booking_no}</strong>
+                            <StatusBadge status={b.status} />
+                          </div>
+                          <p className="text-xs text-black/55">
+                            Pick-up: {formatDateTime(b.pickup_at)}
+                            <br />
+                            Due: {formatDateTime(b.due_at)}
+                          </p>
+                          <p className="text-xs font-semibold text-black/75">
+                            {b.helmets?.map((h) => `${h.type_name} (${h.size}, ${hrs(h.hours)})`).join(', ')}
+                          </p>
+                          <p className="text-sm font-extrabold text-[#ff6b16]">
+                            Total: {formatPHP(Number(b.rental_total) + Number(b.extras_total))}
+                            {Number(b.fees_total) > 0 && (
+                              <span className="ml-1 text-xs font-bold text-red-600">+ {formatPHP(b.fees_total)} fees</span>
+                            )}
+                          </p>
+                        </div>
+                        <div className="flex shrink-0 flex-col items-center">
+                          <QRCodeSVG value={b.booking_no} size={72} />
+                          <span className="mt-1 font-mono text-[10px] font-bold">{b.booking_no}</span>
+                          <button
+                            type="button"
+                            onClick={() => printReceipt(b, shopSettings)}
+                            className="mt-2 rounded-full border border-black/15 px-2.5 py-1 text-[11px] font-bold hover:border-[#ff6b16] hover:text-[#ff6b16]"
+                          >
+                            Receipt
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+            </div>
+
+            {/* RIGHT: stats + rules + profile */}
+            <aside className="space-y-4">
+              <div className="grid grid-cols-2 gap-3">
+                {[
+                  { label: 'Upcoming & active', value: activeRentalsCount },
+                  { label: 'Completed rides', value: completedCount },
+                  { label: 'Total bookings', value: customerBookings.length },
+                  { label: 'Total spent', value: formatPHP(totalSpent) },
+                ].map((s) => (
+                  <div key={s.label} className="rounded-2xl border border-black/8 bg-white p-4 shadow-sm">
+                    <span className="text-[10px] font-extrabold uppercase tracking-[0.12em] text-black/40">{s.label}</span>
+                    <strong className="mt-2 block text-2xl font-extrabold">{s.value}</strong>
                   </div>
                 ))}
               </div>
-            </section>
-          )}
+
+              <div className="rounded-2xl border border-black/8 bg-white p-5 shadow-sm">
+                <h3 className="text-sm font-extrabold uppercase tracking-[0.1em]">Rental rules</h3>
+                <ul className="mt-3 space-y-2.5 text-sm text-black/65">
+                  <li>⏱ 15-minute grace period, then ₱50 per hour late, per helmet.</li>
+                  <li>🪖 Each helmet can have its own hours (e.g. 1 hr for a friend).</li>
+                  <li>💵 Cash deposit or a valid ID is held until you return.</li>
+                  <li>🧼 Every helmet is sanitized before the next rider.</li>
+                  <li>❌ Free cancellation while your booking is pending or confirmed.</li>
+                </ul>
+              </div>
+
+              <div className="rounded-2xl border border-black/8 bg-white p-5 shadow-sm">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-sm font-extrabold uppercase tracking-[0.1em]">Profile</h3>
+                  {!editingProfile && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setProfileForm({ full_name: user.full_name || '', email: user.email || '', phone: user.phone || '' });
+                        setEditingProfile(true);
+                      }}
+                      className="text-xs font-bold text-[#ff6b16] hover:underline"
+                    >
+                      Edit
+                    </button>
+                  )}
+                </div>
+                {editingProfile ? (
+                  <form onSubmit={handleSaveProfile} className="mt-3 space-y-2.5">
+                    {[
+                      { k: 'full_name', label: 'Full name', type: 'text' },
+                      { k: 'email', label: 'Email', type: 'email' },
+                      { k: 'phone', label: 'Mobile number', type: 'tel' },
+                    ].map((f) => (
+                      <label key={f.k} className="block">
+                        <span className="text-[11px] font-bold uppercase tracking-wider text-black/45">{f.label}</span>
+                        <input
+                          type={f.type}
+                          required
+                          value={profileForm[f.k]}
+                          onChange={(e) => setProfileForm({ ...profileForm, [f.k]: e.target.value })}
+                          className="mt-1 w-full rounded-lg border border-black/15 px-3 py-2 text-sm outline-none focus:border-[#ff6b16]"
+                        />
+                      </label>
+                    ))}
+                    <div className="flex gap-2 pt-1">
+                      <button type="submit" className="flex-1 rounded-lg bg-[#ff6b16] py-2 text-sm font-extrabold text-white hover:bg-[#e95608]">
+                        Save
+                      </button>
+                      <button type="button" onClick={() => setEditingProfile(false)} className="flex-1 rounded-lg border border-black/15 py-2 text-sm font-bold">
+                        Cancel
+                      </button>
+                    </div>
+                  </form>
+                ) : (
+                  <dl className="mt-3 space-y-2 text-sm">
+                    <div className="flex justify-between gap-3"><dt className="text-black/45">Name</dt><dd className="text-right font-semibold">{user.full_name}</dd></div>
+                    <div className="flex justify-between gap-3"><dt className="text-black/45">Email</dt><dd className="truncate text-right font-semibold">{user.email}</dd></div>
+                    <div className="flex justify-between gap-3"><dt className="text-black/45">Phone</dt><dd className="text-right font-semibold">{user.phone}</dd></div>
+                    <div className="flex justify-between gap-3"><dt className="text-black/45">Status</dt><dd className="flex items-center gap-1.5 font-semibold text-emerald-700"><span className="size-2 rounded-full bg-emerald-500" /> Active</dd></div>
+                  </dl>
+                )}
+
+                <div className="mt-4 border-t border-black/8 pt-3">
+                  {!showPwForm ? (
+                    <button type="button" onClick={() => setShowPwForm(true)} className="text-xs font-bold text-[#ff6b16] hover:underline">
+                      Change password
+                    </button>
+                  ) : (
+                    <form onSubmit={handleChangePassword} className="space-y-2.5">
+                      {[
+                        { k: 'current', label: 'Current password', ac: 'current-password' },
+                        { k: 'next', label: 'New password (min 8)', ac: 'new-password' },
+                        { k: 'confirm', label: 'Confirm new password', ac: 'new-password' },
+                      ].map((f) => (
+                        <label key={f.k} className="block">
+                          <span className="text-[11px] font-bold uppercase tracking-wider text-black/45">{f.label}</span>
+                          <input
+                            type="password"
+                            required
+                            autoComplete={f.ac}
+                            value={pwForm[f.k]}
+                            onChange={(e) => setPwForm({ ...pwForm, [f.k]: e.target.value })}
+                            className="mt-1 w-full rounded-lg border border-black/15 px-3 py-2 text-sm outline-none focus:border-[#ff6b16]"
+                          />
+                        </label>
+                      ))}
+                      <div className="flex gap-2 pt-1">
+                        <button type="submit" className="flex-1 rounded-lg bg-[#1b1d1a] py-2 text-sm font-extrabold text-white hover:bg-[#ff6b16]">
+                          Update password
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowPwForm(false);
+                            setPwForm({ current: '', next: '', confirm: '' });
+                          }}
+                          className="flex-1 rounded-lg border border-black/15 py-2 text-sm font-bold"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </form>
+                  )}
+                </div>
+              </div>
+
+              <p className="text-center text-xs text-black/45">
+                <button type="button" onClick={() => setLegalDoc('terms')} className="font-semibold hover:text-[#ff6b16]">Rental Terms</button>
+                {' · '}
+                <button type="button" onClick={() => setLegalDoc('privacy')} className="font-semibold hover:text-[#ff6b16]">Privacy Notice</button>
+              </p>
+            </aside>
+          </div>
         </div>
       </main>
     );

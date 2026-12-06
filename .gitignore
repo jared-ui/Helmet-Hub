@@ -17,3 +17,4 @@ backend/storage/*.sqlite-*
 # OS / editor
 Thumbs.db
 .DS_Store
+backend/storage/.mysql_down

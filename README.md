@@ -78,11 +78,13 @@ New sign-ups and new staff accounts need a password of **at least 8 characters**
 - **Login = PHP session.** `login` verifies the bcrypt hash, then stores only `user_id` in `$_SESSION`. The browser gets an **HttpOnly** cookie (`HELMETHUBSESSID`), which JavaScript can not read or change.
 - **The server decides who you are.** Every protected endpoint loads the user from the session (`currentUser()` / `requireRole()` in `config.php`). Headers like `X-User-Role` and body fields like `staff_id` / `customer_id` are ignored, so a role can not be faked from the browser or Postman.
 - **Access rules**
-  - Public: `catalog`, `login`, `register`
-  - Any signed-in user: `me`, `logout`, `create_booking`, `bookings`, `booking`, `cancel_booking`, `extend_booking`, `submit_feedback`, `notifications`. Customers only ever see or change **their own** bookings.
+  - Public: `catalog`, `login`, `register`, `reset_password` (needs a reset code from staff), `public_reviews`
+  - Any signed-in user: `me`, `logout`, `update_profile`, `change_password`, `create_booking`, `bookings`, `booking`, `cancel_booking`, `extend_booking`, `submit_feedback`, `notifications`. Customers only ever see or change **their own** bookings.
   - **Owner (admin) = view-only:** can open every page (`bookings`, `booking`, `units`, `extras_manage`, `staff_manage`, `settings_manage`, `dashboard_stats`, `catalog`) but **every change returns `403`**, except one: the owner **adds new staff accounts** (`staff_manage`). Checked once at the top of `api.php`.
-  - **Staff** do all the work: `confirm_booking`, `pickup_booking`, `return_booking`, `units`, `extras_manage`, `pricing_manage`, `settings_manage`, `reset_demo_worked_example`. Staff can see the staff list but cannot add staff (`403`).
+  - **Staff** do all the work: `confirm_booking`, `pickup_booking`, `return_booking`, `units`, `extras_manage`, `pricing_manage`, `settings_manage`, `reset_demo_worked_example`, `reset_code`. Staff can see the staff list but cannot add staff (`403`).
   - Staff accounts have exactly **one role: staff** (new accounts are always created as `staff`; the staff list shows staff only).
+- **Wrong passwords:** 5 wrong passwords in a row lock that account for 15 minutes (`users.failed_logins`, `users.locked_until`).
+- **Forgot password (no email needed):** the customer shows a valid ID at the shop, staff open **Customers → Reset code**, and the customer enters the 6-digit code on **Forgot password?**. The code is stored hashed, works once, expires in 30 minutes, and is cancelled after 5 wrong tries.
 - **SQL injection:** every query with user input uses PDO prepared statements.
 - **CORS:** only `http://localhost:5173` may call the API with cookies (no `*`).
 - **Errors:** the browser gets a generic message. Details go to the PHP terminal log.
@@ -144,3 +146,13 @@ In the app: sign in as **Staff**, then **Reset Demo Data (HH-1042)**. Or in the 
 - [x] **Refund equals deposit minus fees (`1,500 − 150 = PHP 1,350`); fees above deposit show a balance to pay**.
 - [x] **Owner (Admin) is view-only; Staff run the shop**: The owner sees every record but cannot change anything; only the owner adds staff accounts; staff handle bookings, helmets, prices and settings. Enforced in the React UI and in the PHP API from the **server-side session** (`403 Forbidden` for the owner, `401` if not signed in). Faking an `X-User-Role` header does nothing.
 - [x] **Each helmet can have its own duration**: e.g. 1 helmet for 2 hrs + 1 helmet for a friend for 1 hr in the same booking. Price = rate × that helmet's hours (`booking_helmets.hours`); `bookings.hours`/`due_at` = the longest helmet. Each helmet has its own due time, and the late fee is counted **per helmet** from its own due time (friend's helmet returned at the 2-hr mark = 60 min late → PHP 50).
+
+---
+
+## Customer-facing pages (single shop)
+
+- **Homepage:** live hero panel, helmet cards, FAQ, shop location with Google Map + "Get directions", reviews from real customer ratings (appears after the first rating), footer with Rental Terms and Privacy Notice (Data Privacy Act, RA 10173).
+- **Sign up** requires agreeing to the Rental Terms and Privacy Notice. **Sign in** has *Forgot password?*.
+- **Account:** edit name / email / phone, change password, and a printable **receipt** for each booking (Print / Save as PDF).
+- **Shop address, phone and Facebook page** are edited by Staff in **Shop Settings** and update the website, receipts and map.
+- **Reports:** Today / Last 7 days / This month / All time filter, **Export CSV** (opens in Excel) and Print.

@@ -2,9 +2,16 @@
   "version": "2.0.0",
   "tasks": [
     {
+      "label": "0. Start XAMPP MySQL (Port 3306)",
+      "type": "shell",
+      "options": { "shell": { "executable": "powershell.exe", "args": ["-NoProfile", "-Command"] } },
+      "command": "if (Get-Process mysqld -ErrorAction SilentlyContinue) { 'XAMPP MySQL is already running.' } else { Start-Process -WindowStyle Hidden -WorkingDirectory C:\xampp -FilePath C:\xampp\mysql\bin\mysqld.exe -ArgumentList '--defaults-file=C:\xampp\mysql\bin\my.ini','--standalone'; 'Started XAMPP MySQL.' }",
+      "problemMatcher": []
+    },
+    {
       "label": "1. Start PHP Backend (Port 8000)",
       "type": "shell",
-      "command": "C:\\xampp\\php\\php.exe -S 127.0.0.1:8000 -t \"${workspaceFolder}/backend\" \"${workspaceFolder}/backend/index.php\"",
+      "command": "C:\xampp\php\php.exe -S 127.0.0.1:8000 -t \"${workspaceFolder}/backend\" \"${workspaceFolder}/backend/index.php\"",
       "isBackground": true,
       "problemMatcher": []
     },
@@ -20,6 +27,15 @@
     },
     {
       "label": "Run Full Stack (React + PHP)",
+      "dependsOrder": "sequence",
+      "dependsOn": [
+        "0. Start XAMPP MySQL (Port 3306)",
+        "Run Servers"
+      ],
+      "problemMatcher": []
+    },
+    {
+      "label": "Run Servers",
       "dependsOn": [
         "1. Start PHP Backend (Port 8000)",
         "2. Start React Frontend (Port 5173)"

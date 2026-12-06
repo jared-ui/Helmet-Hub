@@ -1,6 +1,14 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { apiRequest } from '../api';
 import { QRCodeSVG, StatusBadge, formatPHP, formatDateTime } from './QRCodeSVG';
+import LegalModal from './LegalModal';
+import { printReceipt } from './receipt';
+
+// "07:00" -> "7:00 AM"
+const fmt12 = (t = '00:00') => {
+  const [h, m] = String(t).split(':').map(Number);
+  return `${((h + 11) % 12) + 1}:${String(m || 0).padStart(2, '0')} ${h < 12 ? 'AM' : 'PM'}`;
+};
 
 function Icon({ name, size = 20 }) {
   const paths = {
@@ -101,14 +109,32 @@ const EXTRA_DESCRIPTIONS = {
   'Phone holder': 'Secure handlebar mount',
 };
 
+const pad2 = (n) => String(n).padStart(2, '0');
+const toDateStr = (d) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+
+// Next full hour from now, inside shop hours (07:00-21:00 by default)
+function defaultPickup(openH = 7, closeH = 21) {
+  const d = new Date();
+  d.setMinutes(0, 0, 0);
+  d.setHours(d.getHours() + 1);
+  if (d.getHours() >= closeH) {
+    d.setDate(d.getDate() + 1);
+    d.setHours(openH);
+  } else if (d.getHours() < openH) {
+    d.setHours(openH);
+  }
+  return { date: toDateStr(d), time: `${pad2(d.getHours())}:00` };
+}
+
 export default function CustomerPortal({
   user,
   onNotify,
   onNavigate,
   onLogout,
 }) {
-  const [date, setDate] = useState('2026-11-09');
-  const [time, setTime] = useState('14:00');
+  // Default pick-up = the next full hour today (or tomorrow 07:00 if the shop is already closed)
+  const [date, setDate] = useState(() => defaultPickup().date);
+  const [time, setTime] = useState(() => defaultPickup().time);
   const [sizes, setSizes] = useState({ 1: 'M', 2: 'L', 3: 'M' });
   const [cardQuantities, setCardQuantities] = useState({ 1: 1, 2: 1, 3: 1 });
   // Each helmet has its OWN duration (e.g. 2 hrs for the rider, 1 hr for a friend)
@@ -141,10 +167,13 @@ export default function CustomerPortal({
   // Checkout fields (PDF rules)
   const [depositType, setDepositType] = useState('cash'); // 'cash' | 'id'
   const [idType, setIdType] = useState('PhilSys National ID');
-  const [idLast4, setIdLast4] = useState('4829');
+  const [idLast4, setIdLast4] = useState('');
   const [paymentMethod, setPaymentMethod] = useState('gcash'); // 'gcash' | 'cash'
-  const [gcashRef, setGcashRef] = useState('GC-908172635');
-  const [agreeTerms, setAgreeTerms] = useState(true);
+  const [gcashRef, setGcashRef] = useState('');
+  const [agreeTerms, setAgreeTerms] = useState(false); // customer must tick it themselves
+  const [legalDoc, setLegalDoc] = useState(null); // null | 'terms' | 'privacy'
+  const [reviews, setReviews] = useState({ reviews: [], average: null, total: 0 });
+  const [openFaq, setOpenFaq] = useState(0);
 
   // Live PHP Backend state
   const [catalog, setCatalog] = useState({
@@ -160,6 +189,18 @@ export default function CustomerPortal({
   const [ratingComment, setRatingComment] = useState('');
 
   const pickupAtStr = `${date} ${time}:00`;
+  const todayStr = toDateStr(new Date());
+
+  // Same rules the server checks: not in the past, and during shop hours
+  const pickupProblem = useMemo(() => {
+    const openT = catalog.settings?.open_time || '07:00';
+    const closeT = catalog.settings?.close_time || '21:00';
+    const when = new Date(`${date}T${time}:00`);
+    if (!date || !time || Number.isNaN(when.getTime())) return 'Choose a pick-up date and time.';
+    if (when.getTime() < Date.now() - 5 * 60 * 1000) return 'That pick-up time has already passed.';
+    if (time < openT || time >= closeT) return `Pick-up must be during shop hours (${openT} – ${closeT}).`;
+    return '';
+  }, [date, time, catalog.settings]);
 
   const loadCatalog = async () => {
     try {
@@ -215,6 +256,13 @@ export default function CustomerPortal({
     loadNotifications();
   }, [user]);
 
+  // Homepage "What riders say" (real ratings customers left after returning)
+  useEffect(() => {
+    apiRequest('public_reviews')
+      .then((r) => setReviews(r))
+      .catch(() => {});
+  }, []);
+
   const helmetsList = useMemo(() => {
     if (catalog.helmet_types.length > 0) {
       return catalog.helmet_types.map((ht) => {
@@ -260,6 +308,16 @@ export default function CustomerPortal({
       },
     ];
   }, [catalog.helmet_types]);
+
+  // Total helmets free for the chosen pick-up window (shown in the hero panel)
+  const heroAvailableTotal = useMemo(
+    () =>
+      helmetsList.reduce(
+        (sum, h) => sum + Object.values(h.availability || {}).reduce((s, n) => s + Number(n || 0), 0),
+        0
+      ),
+    [helmetsList]
+  );
 
   const extrasList = useMemo(() => {
     if (catalog.extras.length > 0) {
@@ -424,6 +482,10 @@ export default function CustomerPortal({
       onNavigate?.('login');
       return;
     }
+    if (pickupProblem) {
+      onNotify(`${pickupProblem} Change the date or time on a helmet card.`, 'error');
+      return;
+    }
     setCheckoutStep('payment');
   };
 
@@ -439,6 +501,18 @@ export default function CustomerPortal({
     }
     if (!agreeTerms) {
       onNotify('Please agree to the rental terms.', 'error');
+      return;
+    }
+    if (pickupProblem) {
+      onNotify(pickupProblem, 'error');
+      return;
+    }
+    if (paymentMethod === 'gcash' && !gcashRef.trim()) {
+      onNotify('Enter your GCash reference number.', 'error');
+      return;
+    }
+    if (depositType === 'id' && !/^\d{4}$/.test(idLast4)) {
+      onNotify('Enter the last 4 digits of your ID.', 'error');
       return;
     }
     try {
@@ -639,7 +713,7 @@ export default function CustomerPortal({
             className="absolute inset-0 h-full w-full object-cover object-[62%_center] opacity-70 sm:object-center"
           />
           <div className="hero-overlay absolute inset-0" />
-          <div className="relative mx-auto flex min-h-[610px] max-w-[1440px] items-center px-5 pb-24 pt-24 sm:min-h-[720px] sm:pb-28 sm:pt-32 lg:min-h-[780px] lg:px-10 lg:pb-24">
+          <div className="relative mx-auto flex min-h-[610px] max-w-[1440px] flex-col justify-center gap-10 px-5 pb-16 pt-28 sm:min-h-[720px] sm:pt-32 lg:min-h-[780px] lg:flex-row lg:items-center lg:justify-between lg:gap-12 lg:px-10 lg:pb-24">
             <div className="max-w-3xl">
               <div className="mb-5 inline-flex items-center gap-2 rounded-full border border-white/20 bg-black/20 px-3 py-2 text-[10px] font-bold uppercase tracking-[0.14em] backdrop-blur-md sm:mb-6 sm:text-xs">
                 <span className="size-2 rounded-full bg-[#ff6b16]" /> Ride ready in minutes
@@ -665,23 +739,64 @@ export default function CustomerPortal({
                 </span>
               </div>
             </div>
-          </div>
-        </section>
 
-        {/* FIND HELMETS (pick-up date, time & duration now live inside each helmet card) */}
-        <section className="relative z-20 mx-auto -mt-9 flex max-w-[1180px] justify-center px-3 sm:-mt-10 sm:px-6">
-          <button
-            onClick={scrollToFleet}
-            className="flex min-h-[72px] items-center justify-center gap-2 rounded-2xl bg-[#ff6b16] px-12 text-sm font-extrabold uppercase tracking-[0.08em] text-white shadow-[0_24px_70px_rgba(18,19,16,0.25)] transition hover:bg-[#e95608] sm:min-h-20 sm:px-16 sm:text-base"
-          >
-            Find helmets <Icon name="arrow" size={18} />
-          </button>
+            {/* FIND HELMETS PANEL (right side of the hero): live rates + availability */}
+            <aside className="w-full max-w-[400px] shrink-0 rounded-3xl border border-white/15 bg-black/40 p-5 shadow-[0_30px_80px_rgba(0,0,0,0.35)] backdrop-blur-xl sm:p-6">
+              <div className="flex items-center justify-between">
+                <span className="text-[10px] font-extrabold uppercase tracking-[0.18em] text-white/55">
+                  Available now
+                </span>
+                <span className="flex items-center gap-1.5 text-[11px] font-bold text-emerald-300">
+                  <span className="size-2 animate-pulse rounded-full bg-emerald-400" /> Live
+                </span>
+              </div>
+              <div className="mt-2 flex items-end gap-2">
+                <strong className="text-5xl font-extrabold tracking-tight">
+                  {heroAvailableTotal.toLocaleString()}
+                </strong>
+                <span className="pb-1.5 text-sm text-white/60">helmets ready to rent</span>
+              </div>
+
+              <div className="mt-5 divide-y divide-white/10 border-y border-white/10">
+                {helmetsList.map((h) => {
+                  const free = Object.values(h.availability || {}).reduce((s, n) => s + Number(n || 0), 0);
+                  return (
+                    <button
+                      key={h.id}
+                      type="button"
+                      onClick={scrollToFleet}
+                      className="flex w-full items-center justify-between py-3 text-left transition hover:text-[#ff8a49]"
+                    >
+                      <span>
+                        <span className="block text-sm font-extrabold">{h.name}</span>
+                        <span className="block text-[11px] text-white/50">{free} available · S to XL</span>
+                      </span>
+                      <span className="text-right">
+                        <strong className="text-lg">₱{h.rate}</strong>
+                        <span className="text-xs text-white/50"> /hr</span>
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <button
+                onClick={scrollToFleet}
+                className="mt-5 flex min-h-16 w-full items-center justify-center gap-2 rounded-2xl bg-[#ff6b16] px-6 text-sm font-extrabold uppercase tracking-[0.08em] text-white shadow-[0_18px_40px_rgba(255,107,22,0.35)] transition hover:bg-[#e95608] sm:text-base"
+              >
+                Find helmets <Icon name="arrow" size={18} />
+              </button>
+              <p className="mt-3 text-center text-[11px] text-white/45">
+                Pick your date, time, size and hours on each helmet card.
+              </p>
+            </aside>
+          </div>
         </section>
 
         {/* FLEET SECTION */}
         <section
           id="fleet"
-          className="mx-auto max-w-[1440px] px-4 pb-20 pt-18 sm:px-5 sm:pb-24 sm:pt-24 lg:px-10 lg:pt-32"
+          className="mx-auto max-w-[1440px] scroll-mt-20 px-4 pb-20 pt-14 sm:px-5 sm:pb-24 sm:pt-20 lg:px-10 lg:pt-24"
         >
           <div className="flex flex-col justify-between gap-6 md:flex-row md:items-end">
             <div>
@@ -760,6 +875,7 @@ export default function CustomerPortal({
                             <input
                               type="date"
                               value={date}
+                              min={todayStr}
                               onChange={(event) => setDate(event.target.value)}
                               className="mt-0.5 w-full bg-transparent text-sm font-bold text-[#171815] outline-none"
                             />
@@ -776,6 +892,9 @@ export default function CustomerPortal({
                             />
                           </label>
                         </div>
+                        {pickupProblem && (
+                          <p className="mt-1.5 rounded-lg bg-red-50 px-2.5 py-1.5 text-[11px] font-semibold text-red-600">{pickupProblem}</p>
+                        )}
                         <div className="mt-2 flex items-center justify-between rounded-xl border border-black/5 bg-[#f7f6f2] p-2.5 px-3.5">
                           <div>
                             <span className="block text-[11px] font-extrabold uppercase tracking-wider text-black/60">
@@ -1084,7 +1203,165 @@ export default function CustomerPortal({
             </button>
           </div>
         </section>
+
+        {/* REVIEWS: real ratings left by customers after a completed rental */}
+        {reviews.total > 0 && (
+          <section id="reviews" className="bg-[#f4f3ef] py-16 sm:py-20">
+            <div className="mx-auto max-w-[1200px] px-5">
+              <div className="flex flex-col items-start justify-between gap-4 sm:flex-row sm:items-end">
+                <div>
+                  <p className="eyebrow">What riders say</p>
+                  <h2 className="section-title">Rated by real customers</h2>
+                </div>
+                <div className="rounded-2xl bg-white px-5 py-3 shadow-sm">
+                  <span className="text-3xl font-extrabold">{reviews.average}</span>
+                  <span className="ml-1 text-lg text-[#ff6b16]">★</span>
+                  <span className="ml-2 text-sm text-black/50">
+                    from {reviews.total} rental{reviews.total === 1 ? '' : 's'}
+                  </span>
+                </div>
+              </div>
+              <div className="mt-8 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                {reviews.reviews.map((r, i) => (
+                  <figure key={i} className="flex flex-col rounded-2xl border border-black/8 bg-white p-5 shadow-sm">
+                    <div className="text-lg tracking-wider text-[#ff6b16]" aria-label={`${r.rating} out of 5 stars`}>
+                      {'★'.repeat(r.rating)}
+                      <span className="text-black/15">{'★'.repeat(5 - r.rating)}</span>
+                    </div>
+                    <blockquote className="mt-2 flex-1 text-sm leading-6 text-black/70">
+                      {r.comment ? `“${r.comment}”` : 'Rated without a comment.'}
+                    </blockquote>
+                    <figcaption className="mt-4 text-xs font-bold text-black/50">
+                      {r.name} · {formatDateTime(r.created_at).split(',')[0]}
+                    </figcaption>
+                  </figure>
+                ))}
+              </div>
+            </div>
+          </section>
+        )}
+
+        {/* FAQ */}
+        <section id="faq" className="border-t border-black/8 bg-white py-16 sm:py-20">
+          <div className="mx-auto grid max-w-[1200px] gap-10 px-5 lg:grid-cols-[1fr_1.6fr]">
+            <div>
+              <p className="eyebrow">Questions</p>
+              <h2 className="section-title">Frequently asked</h2>
+              <p className="mt-3 text-sm leading-6 text-black/55">
+                Can&apos;t find your answer? Call us at{' '}
+                <b className="text-black/80">{catalog.settings?.shop_phone || '0917 000 0000'}</b> or visit the shop.
+              </p>
+              <div className="mt-4 flex gap-3 text-sm font-bold">
+                <button type="button" onClick={() => setLegalDoc('terms')} className="text-[#ff6b16] hover:underline">
+                  Rental Terms
+                </button>
+                <button type="button" onClick={() => setLegalDoc('privacy')} className="text-[#ff6b16] hover:underline">
+                  Privacy Notice
+                </button>
+              </div>
+            </div>
+            <div className="divide-y divide-black/8 rounded-2xl border border-black/8">
+              {[
+                {
+                  q: 'What do I need to bring at pick-up?',
+                  a: `Your booking QR code (in your account) and the deposit: cash for each helmet, or one valid government ID that we keep until you return.`,
+                },
+                {
+                  q: 'Can I rent helmets for different hours?',
+                  a: 'Yes. Each helmet in your cart has its own hours, so you can rent one for 2 hours and another for your friend for 1 hour. Each helmet is due at its own time.',
+                },
+                {
+                  q: 'What if I return late?',
+                  a: `You have a ${catalog.settings?.grace_minutes || 15}-minute grace period. After that, it is ₱${catalog.settings?.late_fee_per_hour || 50} per hour for each late helmet. You can also extend from your account before the due time.`,
+                },
+                {
+                  q: 'How do I pay?',
+                  a: `By GCash (send to ${catalog.settings?.gcash_number || '09170000000'} and enter the reference number) or cash at the counter. Staff confirm your payment before pick-up.`,
+                },
+                {
+                  q: 'Are the helmets clean?',
+                  a: 'Every helmet is inspected and sanitized after each return. Balaclavas and hairnets are new and yours to keep.',
+                },
+                {
+                  q: 'Can I cancel my booking?',
+                  a: `Yes, for free from your account before pick-up. If you don't arrive within ${catalog.settings?.no_show_minutes || 30} minutes of your pick-up time, the booking may be marked as a no-show.`,
+                },
+                {
+                  q: 'I forgot my password. What do I do?',
+                  a: 'Visit the shop or call us and show a valid ID. Staff will give you a one-time 6-digit code, then tap "Forgot password?" on the sign-in page.',
+                },
+              ].map((item, i) => (
+                <div key={i}>
+                  <button
+                    type="button"
+                    onClick={() => setOpenFaq(openFaq === i ? -1 : i)}
+                    className="flex w-full items-center justify-between gap-4 px-5 py-4 text-left text-sm font-bold hover:bg-black/[0.02]"
+                    aria-expanded={openFaq === i}
+                  >
+                    {item.q}
+                    <span className="text-lg text-[#ff6b16]">{openFaq === i ? '−' : '+'}</span>
+                  </button>
+                  {openFaq === i && <p className="px-5 pb-4 text-sm leading-6 text-black/60">{item.a}</p>}
+                </div>
+              ))}
+            </div>
+          </div>
+        </section>
+
+        {/* LOCATION & CONTACT */}
+        <section id="location" className="bg-[#1b1d1a] py-16 text-white sm:py-20">
+          <div className="mx-auto grid max-w-[1200px] items-stretch gap-8 px-5 lg:grid-cols-[1fr_1.4fr]">
+            <div className="flex flex-col justify-center">
+              <p className="eyebrow">Visit the shop</p>
+              <h2 className="text-3xl font-extrabold tracking-tight sm:text-4xl">Pick up here.</h2>
+              <dl className="mt-6 space-y-4 text-sm">
+                <div>
+                  <dt className="text-xs font-bold uppercase tracking-wider text-white/45">Address</dt>
+                  <dd className="mt-1 text-base font-semibold">{catalog.settings?.shop_address || 'Normal Road, Baliwasan, Zamboanga City'}</dd>
+                </div>
+                <div>
+                  <dt className="text-xs font-bold uppercase tracking-wider text-white/45">Open daily</dt>
+                  <dd className="mt-1 text-base font-semibold">
+                    {fmt12(catalog.settings?.open_time || '07:00')} – {fmt12(catalog.settings?.close_time || '21:00')}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-xs font-bold uppercase tracking-wider text-white/45">Call or text</dt>
+                  <dd className="mt-1 text-base font-semibold">
+                    <a href={`tel:${(catalog.settings?.shop_phone || '').replace(/\s/g, '')}`} className="hover:text-[#ff6b16]">
+                      {catalog.settings?.shop_phone || '0917 000 0000'}
+                    </a>
+                  </dd>
+                </div>
+                {catalog.settings?.shop_facebook && (
+                  <div>
+                    <dt className="text-xs font-bold uppercase tracking-wider text-white/45">Facebook</dt>
+                    <dd className="mt-1 text-base font-semibold">{catalog.settings.shop_facebook}</dd>
+                  </div>
+                )}
+              </dl>
+              <a
+                href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(catalog.settings?.shop_address || 'Zamboanga City')}`}
+                target="_blank"
+                rel="noreferrer"
+                className="mt-7 inline-flex w-fit items-center gap-2 rounded-full bg-[#ff6b16] px-6 py-3 text-sm font-extrabold hover:bg-[#e95608]"
+              >
+                Get directions →
+              </a>
+            </div>
+            <div className="min-h-[280px] overflow-hidden rounded-3xl border border-white/10">
+              <iframe
+                title="HelmetHub location map"
+                src={`https://maps.google.com/maps?q=${encodeURIComponent(catalog.settings?.shop_address || 'Zamboanga City')}&z=15&output=embed`}
+                className="h-full min-h-[280px] w-full grayscale-[30%]"
+                loading="lazy"
+                referrerPolicy="no-referrer-when-downgrade"
+              />
+            </div>
+          </div>
+        </section>
       </main>
+      <LegalModal doc={legalDoc} settings={catalog.settings || {}} onClose={() => setLegalDoc(null)} />
 
       {/* FOOTER */}
       <footer className="bg-[#151614] px-5 pb-28 pt-10 text-white md:py-10">
@@ -1098,8 +1375,17 @@ export default function CustomerPortal({
             </span>
           </div>
           <p className="text-xs text-white/40">
-            Open daily · 7:00 AM – 9:00 PM · Safe rides start here.
+            Open daily · {fmt12(catalog.settings?.open_time || '07:00')} – {fmt12(catalog.settings?.close_time || '21:00')} · Safe rides start here.
           </p>
+        </div>
+        <div className="mx-auto flex max-w-[1200px] flex-wrap items-center justify-center gap-x-6 gap-y-2 pt-6 text-xs text-white/45 sm:justify-between">
+          <span>© {new Date().getFullYear()} HelmetHub · {catalog.settings?.shop_address || 'Zamboanga City'}</span>
+          <span className="flex gap-5">
+            <a href="#faq" className="hover:text-white">FAQ</a>
+            <a href="#location" className="hover:text-white">Location</a>
+            <button type="button" onClick={() => setLegalDoc('terms')} className="hover:text-white">Rental Terms</button>
+            <button type="button" onClick={() => setLegalDoc('privacy')} className="hover:text-white">Privacy</button>
+          </span>
         </div>
       </footer>
 
@@ -1478,7 +1764,13 @@ export default function CustomerPortal({
                       onChange={(e) => setAgreeTerms(e.target.checked)}
                       className="accent-[#ff6b16]"
                     />
-                    I agree to the rental terms & fee schedule
+                    <span>
+                      I agree to the{' '}
+                      <button type="button" onClick={(e) => { e.preventDefault(); setLegalDoc('terms'); }} className="text-[#ff6b16] underline">
+                        Rental Terms
+                      </button>{' '}
+                      &amp; fee schedule
+                    </span>
                   </label>
                 </div>
 
@@ -1643,6 +1935,14 @@ export default function CustomerPortal({
                         </div>
                       ))}
                     </div>
+
+                    <button
+                      type="button"
+                      onClick={() => printReceipt(activeBooking, catalog.settings || {})}
+                      className="w-full rounded-xl border border-black/15 py-2.5 text-xs font-extrabold uppercase tracking-wider hover:border-[#ff6b16] hover:text-[#ff6b16]"
+                    >
+                      Print / save receipt
+                    </button>
 
                     {(activeBooking.status === 'completed' || activeBooking.charges?.length > 0) && (
                       <div className="rounded-2xl bg-[#e7f2e8] p-4 text-xs space-y-1.5">

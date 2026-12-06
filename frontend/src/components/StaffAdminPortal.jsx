@@ -2,14 +2,15 @@ import React, { useState, useEffect } from 'react';
 import {
   LayoutDashboard, CalendarCheck, LogOut, LogIn, ShieldCheck, Package,
   DollarSign, Users, Settings, BarChart3, Search, QrCode, CheckCircle2,
-  AlertTriangle, Printer, Sparkles, RefreshCw, Plus, Camera, Check, Lock, Eye
+  AlertTriangle, Printer, Sparkles, RefreshCw, Plus, Camera, Check, Lock, Eye, UserCog, KeyRound
 } from 'lucide-react';
 import { apiRequest } from '../api';
 import { QRCodeSVG, StatusBadge, formatPHP, formatDateTime } from './QRCodeSVG';
 
 export default function StaffAdminPortal({ user, onNotify }) {
   const [section, setSection] = useState('dashboard'); // 'dashboard'|'bookings'|'pickup'|'return'|'helmets'|'extras'|'pricing'|'staff'|'settings'|'reports'
-  const [bookings, setBookings] = useState([]);
+  const [bookings, setBookings] = useState([]); // filtered list (Bookings page search / status chips)
+  const [allBookings, setAllBookings] = useState([]); // every booking (dashboard, pick-up, return, reports)
   const [units, setUnits] = useState([]);
   const [catalog, setCatalog] = useState({ helmet_types: [], extras: [], damage_types: [], settings: {} });
   const [statsData, setStatsData] = useState({ stats: {}, charges_breakdown: [], feedback: [] });
@@ -23,7 +24,7 @@ export default function StaffAdminPortal({ user, onNotify }) {
   // Pick-up form state (5-step checklist from PDF page 11)
   const [puDepositType, setPuDepositType] = useState('cash');
   const [puIdType, setPuIdType] = useState('PhilSys National ID');
-  const [puIdLast4, setPuIdLast4] = useState('4829');
+  const [puIdLast4, setPuIdLast4] = useState('');
   const [puAssignments, setPuAssignments] = useState({}); // { [booking_helmet_id]: { helmet_unit_id, notes } }
   const [puExtrasChecked, setPuExtrasChecked] = useState(true);
   const [scanningForHelmetId, setScanningForHelmetId] = useState(null);
@@ -50,6 +51,11 @@ export default function StaffAdminPortal({ user, onNotify }) {
   const [editHelmetTypes, setEditHelmetTypes] = useState([]);
   const [editDamageTypes, setEditDamageTypes] = useState([]);
   const [editSettings, setEditSettings] = useState({});
+  const [reportRange, setReportRange] = useState('all'); // today | week | month | all
+  // Customers page (find a customer, give a password reset code after checking their ID)
+  const [customers, setCustomers] = useState([]);
+  const [customerSearch, setCustomerSearch] = useState('');
+  const [resetResult, setResetResult] = useState(null); // { name, code, expires_at }
   const [newStaff, setNewStaff] = useState({ full_name: '', email: '', phone: '', password: '' });
 
   // Owner (admin) = view-only: sees every record but changes nothing.
@@ -59,13 +65,16 @@ export default function StaffAdminPortal({ user, onNotify }) {
 
   const loadAll = async () => {
     try {
-      const [bData, uData, cData, sData] = await Promise.all([
-        apiRequest('bookings', { params: { search: searchCode, status: statusFilter } }),
+      const filtered = Boolean(searchCode || statusFilter);
+      const [aData, uData, cData, sData, fData] = await Promise.all([
+        apiRequest('bookings'),
         apiRequest('units'),
         apiRequest('catalog'),
         apiRequest('dashboard_stats'),
+        filtered ? apiRequest('bookings', { params: { search: searchCode, status: statusFilter } }) : null,
       ]);
-      setBookings(bData.bookings || []);
+      setAllBookings(aData.bookings || []);
+      setBookings((filtered ? fData.bookings : aData.bookings) || []);
       setUnits(uData.units || []);
       setCatalog(cData);
       setEditHelmetTypes(cData.helmet_types || []);
@@ -75,6 +84,8 @@ export default function StaffAdminPortal({ user, onNotify }) {
 
       const stData = await apiRequest('staff_manage');
       setStaffList(stData.staff || []);
+      const cuData = await apiRequest('customers');
+      setCustomers(cuData.customers || []);
     } catch (err) {
       console.error(err);
     }
@@ -89,7 +100,7 @@ export default function StaffAdminPortal({ user, onNotify }) {
     setSelectedBooking(b);
     setPuDepositType(b.deposit_type || 'cash');
     setPuIdType(b.id_type || 'PhilSys National ID');
-    setPuIdLast4(b.id_last4 || '4829');
+    setPuIdLast4(b.id_last4 || '');
 
     // Auto-pair available units per requested helmet type & size
     const usedUnitIds = new Set();
@@ -398,9 +409,105 @@ export default function StaffAdminPortal({ user, onNotify }) {
 
   const liveCalc = computeLiveReturnCalc();
 
-  const upcomingPickups = bookings.filter((b) => ['pending', 'confirmed'].includes(b.status));
-  const activeList = bookings.filter((b) => b.status === 'active');
-  const overdueList = bookings.filter((b) => b.status === 'overdue');
+  // Use ALL bookings here, so a filter on the Bookings page never empties the dashboard
+  const upcomingPickups = allBookings.filter((b) => ['pending', 'confirmed'].includes(b.status));
+  const activeList = allBookings.filter((b) => b.status === 'active');
+  const overdueList = allBookings.filter((b) => b.status === 'overdue');
+  const returnable = allBookings.filter((b) => ['active', 'overdue'].includes(b.status));
+
+  // ---- Report numbers (computed from every booking) ----
+  const money = (b) => Number(b.rental_total || 0) + Number(b.extras_total || 0) + Number(b.fees_total || 0);
+  const makeReport = (list) => {
+    const paid = list.filter((b) => !['cancelled', 'no_show', 'pending'].includes(b.status));
+    return {
+      revenue: paid.reduce((s, b) => s + money(b), 0),
+      rentalRevenue: paid.reduce((s, b) => s + Number(b.rental_total || 0), 0),
+      extrasRevenue: paid.reduce((s, b) => s + Number(b.extras_total || 0), 0),
+      feesRevenue: paid.reduce((s, b) => s + Number(b.fees_total || 0), 0),
+      completed: list.filter((b) => b.status === 'completed').length,
+      byStatus: ['pending', 'confirmed', 'active', 'overdue', 'completed', 'cancelled', 'no_show'].map((st) => ({
+        status: st,
+        count: list.filter((b) => b.status === st).length,
+      })),
+      byType: (catalog.helmet_types || []).map((ht) => {
+        const lines = paid.flatMap((b) => (b.helmets || []).filter((h) => Number(h.helmet_type_id) === Number(ht.id)));
+        return {
+          name: ht.name,
+          rentals: lines.length,
+          hours: lines.reduce((s, h) => s + Number(h.hours || 0), 0),
+          revenue: lines.reduce((s, h) => s + Number(h.line_total || 0), 0),
+        };
+      }),
+      bySize: ['S', 'M', 'L', 'XL'].map((sz) => ({
+        size: sz,
+        count: paid.reduce((s, b) => s + (b.helmets || []).filter((h) => h.size === sz).length, 0),
+      })),
+    };
+  };
+  const report = makeReport(allBookings); // dashboard: all time
+
+  // Reports page: date range (by pick-up date) + CSV export for Excel
+  const inRange = (b) => {
+    if (reportRange === 'all') return true;
+    const d = new Date(String(b.pickup_at).replace(' ', 'T'));
+    const now = new Date();
+    const start = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    if (reportRange === 'week') start.setDate(start.getDate() - 6);
+    if (reportRange === 'month') start.setDate(1);
+    return d >= start;
+  };
+  const reportList = allBookings.filter(inRange);
+  const rReport = makeReport(reportList);
+  const exportCsv = () => {
+    const cols = ['booking_no', 'customer_name', 'status', 'pickup_at', 'due_at', 'returned_at', 'payment_method',
+      'rental_total', 'extras_total', 'fees_total', 'deposit_type', 'deposit_total', 'deposit_refund'];
+    const q = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const rows = [cols.join(','), ...reportList.map((b) => cols.map((c) => q(b[c])).join(','))];
+    const blob = new Blob(['﻿' + rows.join('\r\n')], { type: 'text/csv;charset=utf-8' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `helmethub-bookings-${reportRange}-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  };
+  const recentBookings = [...allBookings].sort((a, b) => Number(b.id) - Number(a.id)).slice(0, 6);
+
+  // Clickable booking cards for the Pick-up and Return screens (fills the empty screen)
+  const BookingPickList = ({ list, onPick, emptyText, actionLabel }) =>
+    list.length === 0 ? (
+      <div className="bg-white rounded-card p-10 text-center border border-dashed border-gray-300">
+        <p className="text-gray-500 text-sm">{emptyText}</p>
+      </div>
+    ) : (
+      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+        {list.map((b) => (
+          <button
+            key={b.id}
+            type="button"
+            onClick={() => onPick(b)}
+            className="text-left bg-white rounded-card border border-gray-200 p-4 shadow-sm hover:border-[#FF6B00] hover:shadow-md transition space-y-2"
+          >
+            <div className="flex items-center justify-between">
+              <span className="font-heading font-extrabold text-lg text-[#1F2328]">{b.booking_no}</span>
+              <StatusBadge status={b.status} />
+            </div>
+            <div className="text-sm font-semibold text-gray-800">{b.customer_name}</div>
+            <div className="text-xs text-gray-500">
+              Pick-up {formatDateTime(b.pickup_at)} · Due {formatDateTime(b.due_at)}
+            </div>
+            <div className="text-xs text-gray-700">
+              {(b.helmets || []).map((h) => `${h.type_name} ${h.size} (${h.hours}h)`).join(', ')}
+            </div>
+            <div className="flex items-center justify-between pt-2 border-t border-gray-100">
+              <span className="text-xs font-bold text-[#FF6B00]">
+                {formatPHP(Number(b.rental_total) + Number(b.extras_total))}
+              </span>
+              <span className="text-xs font-bold text-[#1F2328]">{actionLabel} →</span>
+            </div>
+          </button>
+        ))}
+      </div>
+    );
 
   const navItems = [
     { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
@@ -410,7 +517,8 @@ export default function StaffAdminPortal({ user, onNotify }) {
     { id: 'helmets', label: 'Helmets & QR', icon: ShieldCheck },
     { id: 'extras', label: 'Extras Stock', icon: Package },
     { id: 'pricing', label: 'Fees & Prices', icon: DollarSign },
-    { id: 'staff', label: 'Staff Accounts', icon: Users },
+    { id: 'customers', label: 'Customers', icon: Users },
+    { id: 'staff', label: 'Staff Accounts', icon: UserCog },
     { id: 'settings', label: 'Shop Settings', icon: Settings },
     { id: 'reports', label: 'Reports', icon: BarChart3 },
   ].filter((item) => !(isOwner && item.staffWork)); // the owner has no counter work to do
@@ -506,7 +614,7 @@ export default function StaffAdminPortal({ user, onNotify }) {
             <button
               type="button"
               onClick={() => {
-                const hh1042 = bookings.find((b) => b.booking_no === 'HH-1042') || bookings[0];
+                const hh1042 = allBookings.find((b) => b.booking_no === 'HH-1042') || allBookings[0];
                 if (hh1042) {
                   if (['pending', 'confirmed'].includes(hh1042.status)) {
                     openBookingForPickup(hh1042);
@@ -779,6 +887,74 @@ export default function StaffAdminPortal({ user, onNotify }) {
                 )}
               </div>
             </div>
+
+            {/* Recent bookings + revenue by helmet type (fills the lower dashboard) */}
+            <div className="grid grid-cols-1 xl:grid-cols-[1fr_380px] gap-5">
+              <div className="bg-white rounded-card border border-gray-200 shadow-sm overflow-hidden">
+                <div className="flex items-center justify-between px-4 py-3 border-b border-gray-100">
+                  <h3 className="font-heading font-bold text-sm text-[#1F2328]">Recent Bookings</h3>
+                  <button onClick={() => setSection('bookings')} className="text-xs text-[#FF6B00] font-semibold hover:underline">
+                    View all bookings →
+                  </button>
+                </div>
+                {recentBookings.length === 0 ? (
+                  <p className="text-xs text-gray-400 py-8 text-center">No bookings yet.</p>
+                ) : (
+                  <table className="w-full text-left text-xs">
+                    <thead>
+                      <tr className="bg-gray-50 text-gray-500 uppercase font-heading">
+                        <th className="py-2 px-4">Booking</th>
+                        <th className="py-2 px-4">Customer</th>
+                        <th className="py-2 px-4 hidden md:table-cell">Helmets</th>
+                        <th className="py-2 px-4">Total</th>
+                        <th className="py-2 px-4">Status</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-gray-100">
+                      {recentBookings.map((b) => (
+                        <tr key={b.id} className="hover:bg-gray-50">
+                          <td className="py-2.5 px-4 font-mono font-bold text-[#1F2328]">{b.booking_no}</td>
+                          <td className="py-2.5 px-4 font-semibold">{b.customer_name}</td>
+                          <td className="py-2.5 px-4 hidden md:table-cell text-gray-600">
+                            {(b.helmets || []).map((h) => `${h.type_name} ${h.size} (${h.hours}h)`).join(', ')}
+                          </td>
+                          <td className="py-2.5 px-4 font-semibold">{formatPHP(money(b))}</td>
+                          <td className="py-2.5 px-4"><StatusBadge status={b.status} /></td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+
+              <div className="bg-white rounded-card border border-gray-200 p-4 shadow-sm space-y-3">
+                <h3 className="font-heading font-bold text-sm text-[#1F2328]">Rental Revenue by Helmet Type</h3>
+                {report.byType.map((t) => {
+                  const max = Math.max(1, ...report.byType.map((x) => x.revenue));
+                  return (
+                    <div key={t.name}>
+                      <div className="flex justify-between text-xs mb-1">
+                        <span className="font-semibold text-gray-700">{t.name} · {t.rentals} rentals</span>
+                        <span className="font-bold text-[#1F2328]">{formatPHP(t.revenue)}</span>
+                      </div>
+                      <div className="h-2 rounded-full bg-gray-100 overflow-hidden">
+                        <div className="h-full rounded-full bg-[#FF6B00]" style={{ width: `${(t.revenue / max) * 100}%` }} />
+                      </div>
+                    </div>
+                  );
+                })}
+                <div className="grid grid-cols-2 gap-2 pt-2 border-t border-gray-100 text-xs">
+                  <div className="bg-gray-50 rounded-lg p-2.5">
+                    <div className="text-gray-500">Completed rentals</div>
+                    <div className="font-heading font-extrabold text-lg text-[#1F2328]">{report.completed}</div>
+                  </div>
+                  <div className="bg-gray-50 rounded-lg p-2.5">
+                    <div className="text-gray-500">Fees collected</div>
+                    <div className="font-heading font-extrabold text-lg text-[#D32F2F]">{formatPHP(report.feesRevenue)}</div>
+                  </div>
+                </div>
+              </div>
+            </div>
           </div>
         )}
 
@@ -786,7 +962,7 @@ export default function StaffAdminPortal({ user, onNotify }) {
         {/* 2. STAFF PICK-UP SCREEN (5-Step Check-out from Figma Prompt 6) */}
         {/* =============================================================== */}
         {section === 'pickup' && (
-          <div className="space-y-6 max-w-4xl">
+          <div className="space-y-6 max-w-6xl">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h2 className="font-heading font-extrabold text-2xl text-[#1F2328]">
@@ -814,8 +990,16 @@ export default function StaffAdminPortal({ user, onNotify }) {
             </div>
 
             {!selectedBooking ? (
-              <div className="bg-white rounded-card p-8 text-center border border-gray-200">
-                <p className="text-gray-500 mb-3">Select an upcoming booking above or scan a customer booking QR code.</p>
+              <div className="space-y-3">
+                <p className="text-sm text-gray-500">
+                  Choose a booking to check out, or scan the customer's booking QR code in the bar above.
+                </p>
+                <BookingPickList
+                  list={upcomingPickups}
+                  onPick={openBookingForPickup}
+                  emptyText="No bookings waiting for pick-up right now."
+                  actionLabel="Start pick-up"
+                />
               </div>
             ) : (
               <div className="bg-white rounded-card border border-gray-200 p-6 shadow-sm space-y-6">
@@ -1086,11 +1270,11 @@ export default function StaffAdminPortal({ user, onNotify }) {
               </div>
               <div className="flex flex-wrap gap-2">
                 {bookings
-                  .filter((b) => ['active', 'overdue', 'confirmed'].includes(b.status))
+                  .filter((b) => ['active', 'overdue'].includes(b.status))
                   .map((b) => (
                     <button
                       key={b.id}
-                      onClick={() => openBookingForReturn(b, b.booking_no === 'HH-1042')}
+                      onClick={() => openBookingForReturn(b, false)}
                       className={`px-3 py-1.5 rounded-card text-xs font-bold border ${
                         selectedBooking?.id === b.id
                           ? 'bg-[#1F2328] text-white border-[#1F2328]'
@@ -1104,8 +1288,16 @@ export default function StaffAdminPortal({ user, onNotify }) {
             </div>
 
             {!selectedBooking ? (
-              <div className="bg-white rounded-card p-8 text-center border border-gray-200">
-                <p className="text-gray-500">Select an active/overdue booking above to inspect and settle.</p>
+              <div className="space-y-3">
+                <p className="text-sm text-gray-500">
+                  Choose a rental that is out with a customer to inspect the helmets and settle the deposit.
+                </p>
+                <BookingPickList
+                  list={returnable}
+                  onPick={(b) => openBookingForReturn(b, false)}
+                  emptyText="No active or overdue rentals to return right now."
+                  actionLabel="Inspect & return"
+                />
               </div>
             ) : (
               <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
@@ -1817,8 +2009,49 @@ export default function StaffAdminPortal({ user, onNotify }) {
         {/* 6. EXTRAS STOCK MANAGEMENT */}
         {/* =============================================================== */}
         {section === 'extras' && (
-          <div className="space-y-4 max-w-3xl">
+          <div className="space-y-4">
             <h2 className="font-heading font-extrabold text-2xl text-[#1F2328]">Extras Inventory & Stock</h2>
+            {(() => {
+              const ex = catalog.extras || [];
+              const low = ex.filter((e) => Number(e.stock_qty) <= 15);
+              const sold = allBookings
+                .filter((b) => !['cancelled', 'no_show'].includes(b.status))
+                .reduce((s, b) => s + (b.extras || []).reduce((t, e) => t + Number(e.qty || 0), 0), 0);
+              return (
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+                  <div className="bg-white rounded-card border border-gray-200 p-4 shadow-sm">
+                    <div className="text-xs text-gray-500 font-semibold">Items in stock</div>
+                    <div className="font-heading font-extrabold text-2xl text-[#1F2328] mt-1">
+                      {ex.reduce((s, e) => s + Number(e.stock_qty || 0), 0)}
+                    </div>
+                    <div className="text-[11px] text-gray-500 mt-1">{ex.length} kinds of extras</div>
+                  </div>
+                  <div className="bg-white rounded-card border border-gray-200 p-4 shadow-sm">
+                    <div className="text-xs text-gray-500 font-semibold">Extras rented / sold</div>
+                    <div className="font-heading font-extrabold text-2xl text-[#FF6B00] mt-1">{sold}</div>
+                    <div className="text-[11px] text-gray-500 mt-1">across all bookings</div>
+                  </div>
+                  <div className="bg-white rounded-card border border-gray-200 p-4 shadow-sm">
+                    <div className="text-xs text-gray-500 font-semibold">Customer keeps (hygiene)</div>
+                    <div className="font-heading font-extrabold text-2xl text-[#1F2328] mt-1">
+                      {ex.filter((e) => !Number(e.is_returnable)).length}
+                    </div>
+                    <div className="text-[11px] text-gray-500 mt-1">
+                      {ex.filter((e) => Number(e.is_returnable)).length} are returned & checked
+                    </div>
+                  </div>
+                  <div className={`rounded-card border p-4 shadow-sm ${low.length ? 'bg-orange-50 border-orange-200' : 'bg-white border-gray-200'}`}>
+                    <div className="text-xs text-gray-500 font-semibold">Low stock (15 or less)</div>
+                    <div className={`font-heading font-extrabold text-2xl mt-1 ${low.length ? 'text-[#D32F2F]' : 'text-[#2E7D32]'}`}>
+                      {low.length}
+                    </div>
+                    <div className="text-[11px] text-gray-500 mt-1 truncate">
+                      {low.length ? low.map((e) => e.name).join(', ') : 'All extras well stocked'}
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
             <div className="bg-white rounded-card border border-gray-200 shadow-sm overflow-hidden">
               <table className="w-full text-left border-collapse text-sm">
                 <thead>
@@ -1878,7 +2111,8 @@ export default function StaffAdminPortal({ user, onNotify }) {
         {/* 7. ADMIN ONLY: FEES & PRICES (Enforces Role Guard from Checklist) */}
         {/* =============================================================== */}
         {section === 'pricing' && (
-          <div className="space-y-6 max-w-3xl">
+          <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_340px] gap-6 items-start">
+          <div className="space-y-6">
             <div className="flex items-center justify-between">
               <div>
                 <h2 className="font-heading font-extrabold text-2xl text-[#1F2328]">
@@ -1992,13 +2226,166 @@ export default function StaffAdminPortal({ user, onNotify }) {
               )}
             </div>
           </div>
+
+          {/* Price preview: what a customer pays */}
+          <aside className="space-y-4">
+            <div className="bg-[#1F2328] text-white rounded-card p-5 shadow-sm">
+              <h3 className="font-heading font-bold text-base">Customer Price Preview</h3>
+              <p className="text-[11px] text-gray-400 mt-0.5">Rental per helmet for common durations</p>
+              <table className="w-full text-xs mt-3">
+                <thead>
+                  <tr className="text-gray-400 text-left">
+                    <th className="py-1">Type</th>
+                    <th className="py-1 text-right">1 hr</th>
+                    <th className="py-1 text-right">3 hrs</th>
+                    <th className="py-1 text-right">8 hrs</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-white/10">
+                  {editHelmetTypes.map((ht) => (
+                    <tr key={ht.id}>
+                      <td className="py-2 font-semibold">{ht.name}</td>
+                      {[1, 3, 8].map((h) => (
+                        <td key={h} className="py-2 text-right font-bold text-[#FF6B00]">
+                          {formatPHP(Number(ht.hourly_rate || 0) * h)}
+                        </td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <div className="bg-white rounded-card border border-gray-200 p-5 shadow-sm text-xs text-gray-600 space-y-2">
+              <h3 className="font-heading font-bold text-sm text-[#1F2328]">How fees are charged</h3>
+              <p><b>Late:</b> {formatPHP(catalog.settings?.late_fee_per_hour || 50)} per hour per helmet, after a {catalog.settings?.grace_minutes || 15}-minute grace period. Each helmet is checked against its own due time.</p>
+              <p><b>Damage:</b> taken from the cash deposit at return (scratch, broken visor).</p>
+              <p><b>Lost helmet:</b> the lost-helmet fee above is charged, and the unit is marked lost.</p>
+              <p><b>Deposit:</b> cash deposit minus charges is refunded at return; an ID deposit is handed back.</p>
+            </div>
+          </aside>
+          </div>
         )}
 
         {/* =============================================================== */}
         {/* 8. STAFF ACCOUNTS (one role only: Staff. Only the Owner adds staff) */}
         {/* =============================================================== */}
+        {section === 'customers' && (() => {
+          const q = customerSearch.trim().toLowerCase();
+          const shown = customers.filter(
+            (c) => !q || [c.full_name, c.email, c.phone].some((v) => String(v || '').toLowerCase().includes(q))
+          );
+          const giveResetCode = async (c) => {
+            if (!window.confirm(`Did you check a valid ID for ${c.full_name}? A one-time reset code will be created.`)) return;
+            try {
+              const r = await apiRequest('reset_code', { method: 'POST', body: { user_id: c.id } });
+              setResetResult({ name: c.full_name, email: c.email, code: r.code, expires_at: r.expires_at });
+            } catch (err) {
+              onNotify(err.message, 'error');
+            }
+          };
+          return (
+            <div className="space-y-6">
+              <div className="flex flex-wrap items-end justify-between gap-3">
+                <div>
+                  <h2 className="font-heading font-extrabold text-2xl text-[#1F2328]">Customers</h2>
+                  <p className="text-xs text-gray-500">
+                    Find a customer and see their rentals.{canEdit && ' Forgot password? Check their ID, then give a reset code.'}
+                  </p>
+                </div>
+                <div className="relative w-full sm:w-80">
+                  <Search className="w-4 h-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    value={customerSearch}
+                    onChange={(e) => setCustomerSearch(e.target.value)}
+                    placeholder="Search name, email or phone"
+                    className="w-full pl-9 pr-3 py-2 border border-gray-300 rounded-lg text-sm outline-none focus:border-[#FF6B00]"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+                {[
+                  { label: 'Registered customers', value: customers.length },
+                  { label: 'With at least 1 booking', value: customers.filter((c) => Number(c.bookings_count) > 0).length },
+                  { label: 'Repeat customers (2+)', value: customers.filter((c) => Number(c.bookings_count) >= 2).length },
+                  { label: 'Locked (wrong passwords)', value: customers.filter((c) => c.locked_until && new Date(String(c.locked_until).replace(' ', 'T')) > new Date()).length },
+                ].map((k) => (
+                  <div key={k.label} className="bg-white rounded-card border border-gray-200 p-4 shadow-sm">
+                    <div className="text-xs text-gray-500 font-semibold">{k.label}</div>
+                    <div className="font-heading font-extrabold text-2xl mt-1 text-[#1F2328]">{k.value}</div>
+                  </div>
+                ))}
+              </div>
+
+              {resetResult && (
+                <div className="bg-[#FFF4EB] border border-[#FF6B00]/40 rounded-card p-5 flex flex-wrap items-center justify-between gap-4">
+                  <div>
+                    <div className="text-xs font-bold uppercase text-[#FF6B00]">Reset code for {resetResult.name}</div>
+                    <div className="font-mono font-extrabold text-4xl tracking-[0.3em] text-[#1F2328] mt-1">{resetResult.code}</div>
+                    <div className="text-xs text-gray-600 mt-1">
+                      Tell the customer this code. They tap <b>Forgot password?</b> on sign-in and enter {resetResult.email}, the code and a new password.
+                      Works once, until {formatDateTime(resetResult.expires_at)}.
+                    </div>
+                  </div>
+                  <button type="button" onClick={() => setResetResult(null)} className="px-4 py-2 rounded-lg border border-gray-300 bg-white text-sm font-bold">
+                    Done
+                  </button>
+                </div>
+              )}
+
+              <div className="bg-white rounded-card border border-gray-200 shadow-sm overflow-x-auto">
+                <table className="w-full text-sm">
+                  <thead className="bg-gray-50 text-xs uppercase text-gray-500">
+                    <tr>
+                      <th className="text-left px-4 py-3">Customer</th>
+                      <th className="text-left px-4 py-3">Phone</th>
+                      <th className="text-right px-4 py-3">Bookings</th>
+                      <th className="text-right px-4 py-3">Total spent</th>
+                      <th className="text-left px-4 py-3">Last booking</th>
+                      <th className="text-left px-4 py-3">Joined</th>
+                      {canEdit && <th className="text-right px-4 py-3">Password</th>}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-gray-100">
+                    {shown.length === 0 && (
+                      <tr>
+                        <td colSpan={7} className="px-4 py-8 text-center text-gray-500">No customers found.</td>
+                      </tr>
+                    )}
+                    {shown.map((c) => (
+                      <tr key={c.id} className="hover:bg-gray-50">
+                        <td className="px-4 py-3">
+                          <div className="font-semibold text-[#1F2328]">{c.full_name}</div>
+                          <div className="text-xs text-gray-500">{c.email}</div>
+                        </td>
+                        <td className="px-4 py-3 text-gray-700">{c.phone}</td>
+                        <td className="px-4 py-3 text-right font-semibold">{c.bookings_count}</td>
+                        <td className="px-4 py-3 text-right font-semibold text-[#FF6B00]">{formatPHP(c.total_spent)}</td>
+                        <td className="px-4 py-3 text-gray-600">{c.last_booking ? formatDateTime(c.last_booking) : '—'}</td>
+                        <td className="px-4 py-3 text-gray-600">{formatDateTime(c.created_at).split(',')[0]}</td>
+                        {canEdit && (
+                          <td className="px-4 py-3 text-right">
+                            <button
+                              type="button"
+                              onClick={() => giveResetCode(c)}
+                              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-gray-300 text-xs font-bold hover:border-[#FF6B00] hover:text-[#FF6B00]"
+                            >
+                              <KeyRound className="w-3.5 h-3.5" /> Reset code
+                            </button>
+                          </td>
+                        )}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          );
+        })()}
+
         {section === 'staff' && (
-          <div className="space-y-6 max-w-3xl">
+          <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_320px] gap-6 items-start">
+          <div className="space-y-6">
             <h2 className="font-heading font-extrabold text-2xl text-[#1F2328]">Staff Accounts</h2>
             <>
                 {isOwner && (
@@ -2108,13 +2495,36 @@ export default function StaffAdminPortal({ user, onNotify }) {
                 </div>
             </>
           </div>
+
+          <aside className="space-y-4 xl:pt-12">
+            <div className="grid grid-cols-2 gap-3">
+              <div className="bg-white rounded-card border border-gray-200 p-4 shadow-sm">
+                <div className="text-xs text-gray-500 font-semibold">Staff accounts</div>
+                <div className="font-heading font-extrabold text-2xl text-[#1F2328] mt-1">{staffList.length}</div>
+              </div>
+              <div className="bg-white rounded-card border border-gray-200 p-4 shadow-sm">
+                <div className="text-xs text-gray-500 font-semibold">Active</div>
+                <div className="font-heading font-extrabold text-2xl text-[#2E7D32] mt-1">
+                  {staffList.filter((s) => Number(s.is_active) === 1).length}
+                </div>
+              </div>
+            </div>
+            <div className="bg-white rounded-card border border-gray-200 p-5 shadow-sm text-xs text-gray-600 space-y-2.5">
+              <h3 className="font-heading font-bold text-sm text-[#1F2328]">Who does what</h3>
+              <p><b className="text-[#FF6B00]">Owner</b> – views every record (bookings, sales, helmets, prices, reports) and adds new staff accounts. Changes nothing else.</p>
+              <p><b className="text-[#FF6B00]">Staff</b> – one role for everyone at the counter: confirm bookings, pick-up, returns & fees, helmets, extras, prices and shop settings.</p>
+              <p className="text-gray-400">New staff sign in with their email and the password set here (at least 8 characters).</p>
+            </div>
+          </aside>
+          </div>
         )}
 
         {/* =============================================================== */}
         {/* 9. SHOP SETTINGS */}
         {/* =============================================================== */}
         {section === 'settings' && (
-          <div className="space-y-4 max-w-2xl">
+          <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_360px] gap-6 items-start">
+          <div className="space-y-4">
             <h2 className="font-heading font-extrabold text-2xl text-[#1F2328]">Shop Rules & Settings</h2>
             <div className="bg-white rounded-card border border-gray-200 p-5 shadow-sm space-y-4">
               {[
@@ -2125,6 +2535,9 @@ export default function StaffAdminPortal({ user, onNotify }) {
                 { key: 'open_time', label: 'Shop Opening Time' },
                 { key: 'close_time', label: 'Shop Closing Time' },
                 { key: 'gcash_number', label: 'Shop Official GCash Number' },
+                { key: 'shop_address', label: 'Shop Address (shown on website & map)', wide: true },
+                { key: 'shop_phone', label: 'Shop Phone Number' },
+                { key: 'shop_facebook', label: 'Facebook Page (optional)', wide: true },
               ].map((item) => (
                 <div key={item.key} className="flex items-center justify-between border-b border-gray-100 pb-3">
                   <label className="text-sm font-semibold text-gray-700">{item.label}</label>
@@ -2133,7 +2546,7 @@ export default function StaffAdminPortal({ user, onNotify }) {
                     disabled={!canEdit}
                     value={editSettings[item.key] || ''}
                     onChange={(e) => setEditSettings({ ...editSettings, [item.key]: e.target.value })}
-                    className="w-44 border border-gray-300 rounded px-3 py-1.5 text-sm font-mono disabled:bg-gray-100"
+                    className={`${item.wide ? 'w-72' : 'w-44'} border border-gray-300 rounded px-3 py-1.5 text-sm ${item.wide ? '' : 'font-mono'} disabled:bg-gray-100`}
                   />
                 </div>
               ))}
@@ -2141,12 +2554,16 @@ export default function StaffAdminPortal({ user, onNotify }) {
                 <button
                   type="button"
                   onClick={async () => {
-                    await apiRequest('settings_manage', {
-                      method: 'POST',
-                      body: { settings: editSettings },
-                    });
-                    loadAll();
-                    onNotify('Shop settings updated!', 'success');
+                    try {
+                      await apiRequest('settings_manage', {
+                        method: 'POST',
+                        body: { settings: editSettings },
+                      });
+                      loadAll();
+                      onNotify('Shop settings updated!', 'success');
+                    } catch (err) {
+                      onNotify(err.message, 'error');
+                    }
                   }}
                   className="bg-[#FF6B00] text-white font-heading font-bold text-xs px-5 py-2.5 rounded-card"
                 >
@@ -2155,6 +2572,39 @@ export default function StaffAdminPortal({ user, onNotify }) {
               )}
             </div>
           </div>
+
+          {/* Live preview of how the rules apply */}
+          <aside className="space-y-4 xl:pt-12">
+            {(() => {
+              const fee = Number(editSettings.late_fee_per_hour || 0);
+              const grace = Number(editSettings.grace_minutes || 0);
+              const ex = [10, 50, 90].map((m) => ({ m, hrs: m <= grace ? 0 : Math.ceil(m / 60) }));
+              return (
+                <div className="bg-[#1F2328] text-white rounded-card p-5 shadow-sm">
+                  <h3 className="font-heading font-bold text-base">Late Fee Preview</h3>
+                  <p className="text-[11px] text-gray-400 mt-0.5">1 helmet returned late, with the values on the left</p>
+                  <div className="mt-3 divide-y divide-white/10 text-sm">
+                    {ex.map(({ m, hrs }) => (
+                      <div key={m} className="flex justify-between py-2">
+                        <span>{m} minutes late</span>
+                        <span className={`font-bold ${hrs ? 'text-[#FF6B00]' : 'text-emerald-400'}`}>
+                          {hrs ? `${hrs} hr → ${formatPHP(hrs * fee)}` : 'Free (grace)'}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              );
+            })()}
+            <div className="bg-white rounded-card border border-gray-200 p-5 shadow-sm text-xs text-gray-600 space-y-2">
+              <h3 className="font-heading font-bold text-sm text-[#1F2328]">Where these rules are used</h3>
+              <p><b>Shop hours:</b> customers can only pick a pick-up time from {editSettings.open_time || '07:00'} to {editSettings.close_time || '21:00'}.</p>
+              <p><b>Minimum hours:</b> every helmet must be rented for at least {editSettings.min_hours || 1} hour(s).</p>
+              <p><b>No-show:</b> staff can mark a booking as No-Show {editSettings.no_show_minutes || 30} minutes after the pick-up time.</p>
+              <p><b>GCash number:</b> shown to customers who pay by GCash.</p>
+            </div>
+          </aside>
+          </div>
         )}
 
         {/* =============================================================== */}
@@ -2162,12 +2612,123 @@ export default function StaffAdminPortal({ user, onNotify }) {
         {/* =============================================================== */}
         {section === 'reports' && (
           <div className="space-y-6">
+            <div className="flex flex-wrap items-center justify-between gap-3">
             <h2 className="font-heading font-extrabold text-2xl text-[#1F2328]">
               Financial, Fee & Rating Reports
             </h2>
+              <div className="flex flex-wrap items-center gap-2">
+                {[
+                  ['today', 'Today'],
+                  ['week', 'Last 7 days'],
+                  ['month', 'This month'],
+                  ['all', 'All time'],
+                ].map(([k, label]) => (
+                  <button
+                    key={k}
+                    type="button"
+                    onClick={() => setReportRange(k)}
+                    className={`px-3 py-1.5 rounded-full text-xs font-bold border ${reportRange === k ? 'bg-[#1F2328] text-white border-[#1F2328]' : 'bg-white text-gray-600 border-gray-300 hover:border-[#FF6B00]'}`}
+                  >
+                    {label}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  onClick={exportCsv}
+                  className="px-3 py-1.5 rounded-full text-xs font-bold bg-[#FF6B00] text-white hover:bg-[#e05e00]"
+                >
+                  Export CSV ({reportList.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => window.print()}
+                  className="px-3 py-1.5 rounded-full text-xs font-bold border border-gray-300 bg-white text-gray-600 hover:border-[#FF6B00] no-print"
+                >
+                  Print
+                </button>
+              </div>
+            </div>
+
+            {/* KPI cards */}
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+              {[
+                { label: 'Total Revenue', value: formatPHP(rReport.revenue), note: 'rentals + extras + fees', color: 'text-[#FF6B00]' },
+                { label: 'Helmet Rentals', value: formatPHP(rReport.rentalRevenue), note: `${rReport.byType.reduce((s, t) => s + t.hours, 0)} helmet-hours rented`, color: 'text-[#1F2328]' },
+                { label: 'Extras Sold', value: formatPHP(rReport.extrasRevenue), note: 'balaclava, gloves, etc.', color: 'text-[#1F2328]' },
+                { label: 'Late / Damage Fees', value: formatPHP(rReport.feesRevenue), note: `${rReport.completed} completed rentals`, color: 'text-[#D32F2F]' },
+              ].map((k) => (
+                <div key={k.label} className="bg-white rounded-card border border-gray-200 p-4 shadow-sm">
+                  <div className="text-xs text-gray-500 font-semibold">{k.label}</div>
+                  <div className={`font-heading font-extrabold text-2xl mt-1 ${k.color}`}>{k.value}</div>
+                  <div className="text-[11px] text-gray-500 mt-1">{k.note}</div>
+                </div>
+              ))}
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+              {/* Bookings by status */}
+              <div className="bg-white rounded-card border border-gray-200 p-5 shadow-sm space-y-3">
+                <h3 className="font-heading font-bold text-base text-[#1F2328]">Bookings by Status</h3>
+                {rReport.byStatus.map((s) => {
+                  const max = Math.max(1, ...rReport.byStatus.map((x) => x.count));
+                  return (
+                    <div key={s.status} className="flex items-center gap-3 text-xs">
+                      <span className="w-20 uppercase font-semibold text-gray-600">{s.status.replace('_', '-')}</span>
+                      <div className="flex-1 h-2 rounded-full bg-gray-100 overflow-hidden">
+                        <div className="h-full rounded-full bg-[#1F2328]" style={{ width: `${(s.count / max) * 100}%` }} />
+                      </div>
+                      <span className="w-6 text-right font-bold">{s.count}</span>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Revenue by helmet type */}
+              <div className="bg-white rounded-card border border-gray-200 p-5 shadow-sm space-y-3">
+                <h3 className="font-heading font-bold text-base text-[#1F2328]">Revenue by Helmet Type</h3>
+                <table className="w-full text-xs">
+                  <thead>
+                    <tr className="text-gray-500 uppercase text-left">
+                      <th className="py-1">Type</th>
+                      <th className="py-1 text-right">Rentals</th>
+                      <th className="py-1 text-right">Hours</th>
+                      <th className="py-1 text-right">Revenue</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-gray-100">
+                    {rReport.byType.map((t) => (
+                      <tr key={t.name}>
+                        <td className="py-2 font-semibold">{t.name}</td>
+                        <td className="py-2 text-right">{t.rentals}</td>
+                        <td className="py-2 text-right">{t.hours}</td>
+                        <td className="py-2 text-right font-bold text-[#FF6B00]">{formatPHP(t.revenue)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              {/* Most rented sizes */}
+              <div className="bg-white rounded-card border border-gray-200 p-5 shadow-sm space-y-3">
+                <h3 className="font-heading font-bold text-base text-[#1F2328]">Most Rented Sizes</h3>
+                <div className="grid grid-cols-4 gap-2 items-end h-32">
+                  {rReport.bySize.map((s) => {
+                    const max = Math.max(1, ...rReport.bySize.map((x) => x.count));
+                    return (
+                      <div key={s.size} className="flex flex-col items-center justify-end h-full gap-1">
+                        <span className="text-xs font-bold">{s.count}</span>
+                        <div className="w-full rounded-t bg-[#FF6B00]" style={{ height: `${Math.max(4, (s.count / max) * 90)}%` }} />
+                        <span className="text-xs font-heading font-bold text-gray-600">{s.size}</span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+
             <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
               <div className="bg-white rounded-card border border-gray-200 p-5 shadow-sm space-y-3">
-                <h3 className="font-heading font-bold text-base text-[#1F2328]">Itemized Charges Breakdown</h3>
+                <h3 className="font-heading font-bold text-base text-[#1F2328]">Itemized Charges Breakdown <span className="text-xs font-semibold text-gray-400">(all time)</span></h3>
                 {statsData.charges_breakdown?.length === 0 ? (
                   <p className="text-xs text-gray-500">No late or damage charges recorded yet.</p>
                 ) : (
