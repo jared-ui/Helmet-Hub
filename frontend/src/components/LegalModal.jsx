@@ -23,12 +23,12 @@ function TermsBody({ s }) {
         before you leave.
       </li>
       <li>
-        <b>No-show.</b> If you do not arrive within {noShow} minutes after your pick-up time, staff may
-        mark the booking as a no-show and release the helmets.
+        <b>No-show.</b> If you do not arrive within {noShow} minutes after your pick-up time, the booking
+        is automatically marked a no-show and the helmets are released.
       </li>
       <li>
         <b>Return &amp; late fee.</b> Each helmet must be returned by its own due time. After a {grace}-minute
-        grace period, a late fee of ₱{late} per hour (or part of an hour) is charged for each late helmet.
+        grace period, a late fee of ₱{late} per hour (or part of an hour) is charged for each late helmet. A helmet's late fee never goes above its lost-helmet fee.
       </li>
       <li>
         <b>Damage &amp; loss.</b> Helmets are inspected at return. Scratches, a broken visor, or a lost

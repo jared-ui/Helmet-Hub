@@ -13,6 +13,8 @@ export default function StaffAdminPortal({ user, onNotify }) {
   const [allBookings, setAllBookings] = useState([]); // every booking (dashboard, pick-up, return, reports)
   const [units, setUnits] = useState([]);
   const [catalog, setCatalog] = useState({ helmet_types: [], extras: [], damage_types: [], settings: {} });
+  // Defense helpers (Demo HH-1042, Reset Demo Data) only show while Demo mode is on in Shop Settings
+  const demoOn = String(catalog.settings?.demo_mode ?? '1') === '1';
   const [statsData, setStatsData] = useState({ stats: {}, charges_breakdown: [], feedback: [] });
   const [staffList, setStaffList] = useState([]);
   const [searchCode, setSearchCode] = useState('');
@@ -338,8 +340,12 @@ export default function StaffAdminPortal({ user, onNotify }) {
       const mins = retUseCustomLate
         ? Math.max(0, Number(retMinutesOverride) + (bookingHours - Number(bh.hours || bookingHours)) * 60)
         : Number(bh.minutes_late ?? selectedBooking.computed?.minutes_late ?? 0);
-      const hrs = mins <= grace ? 0 : Math.ceil(mins / 60);
-      return { bh, mins, hrs };
+      let hrs = mins <= grace ? 0 : Math.ceil(mins / 60);
+      // Same cap as the server: late fee never above this helmet's lost-helmet fee
+      const lostFee = Number(bh.lost_fee || 0);
+      const capped = lateRate > 0 && lostFee > 0 && hrs > Math.floor(lostFee / lateRate);
+      if (capped) hrs = Math.floor(lostFee / lateRate);
+      return { bh, mins, hrs, capped };
     });
     const minsLate = perHelmetLate.reduce((m, x) => Math.max(m, x.mins), 0);
     const lateHours = perHelmetLate.reduce((m, x) => Math.max(m, x.hrs), 0);
@@ -358,9 +364,9 @@ export default function StaffAdminPortal({ user, onNotify }) {
         amount: lateFeeTotal,
       });
     } else {
-      lateHelmets.forEach(({ bh, mins, hrs }) => {
+      lateHelmets.forEach(({ bh, mins, hrs, capped }) => {
         itemLines.push({
-          label: `Late fee ${bh.type_name} (${bh.unit_code || bh.size}, ${bh.hours} hr rental): ${mins} min → ${hrs} hr × PHP ${lateRate}`,
+          label: `Late fee ${bh.type_name} (${bh.unit_code || bh.size}, ${bh.hours} hr rental): ${mins} min → ${hrs} hr × PHP ${lateRate}${capped ? ' (capped at lost-helmet fee)' : ''}`,
           amount: hrs * lateRate,
         });
       });
@@ -575,7 +581,7 @@ export default function StaffAdminPortal({ user, onNotify }) {
           })}
         </nav>
 
-        {canEdit && (
+        {canEdit && demoOn && (
         <div className="p-3 mt-4 border-t border-gray-800 hidden md:block">
           <button
             onClick={async () => {
@@ -622,7 +628,7 @@ export default function StaffAdminPortal({ user, onNotify }) {
           </form>
 
           {/* Quick Demo Buttons for Defense Presentation */}
-          {canEdit && (
+          {canEdit && demoOn && (
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
@@ -913,30 +919,32 @@ export default function StaffAdminPortal({ user, onNotify }) {
                 {recentBookings.length === 0 ? (
                   <p className="text-xs text-gray-400 py-8 text-center">No bookings yet.</p>
                 ) : (
-                  <table className="w-full text-left text-xs">
-                    <thead>
-                      <tr className="bg-gray-50 text-gray-500 uppercase font-heading">
-                        <th className="py-2 px-4">Booking</th>
-                        <th className="py-2 px-4">Customer</th>
-                        <th className="py-2 px-4 hidden md:table-cell">Helmets</th>
-                        <th className="py-2 px-4">Total</th>
-                        <th className="py-2 px-4">Status</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-gray-100">
-                      {recentBookings.map((b) => (
-                        <tr key={b.id} className="hover:bg-gray-50">
-                          <td className="py-2.5 px-4 font-mono font-bold text-[#1F2328]">{b.booking_no}</td>
-                          <td className="py-2.5 px-4 font-semibold">{b.customer_name}</td>
-                          <td className="py-2.5 px-4 hidden md:table-cell text-gray-600">
-                            {(b.helmets || []).map((h) => `${h.type_name} ${h.size} (${h.hours}h)`).join(', ')}
-                          </td>
-                          <td className="py-2.5 px-4 font-semibold">{formatPHP(money(b))}</td>
-                          <td className="py-2.5 px-4"><StatusBadge status={b.status} /></td>
+                  <div className="overflow-x-auto">
+                    <table className="w-full min-w-[560px] text-left text-xs">
+                      <thead>
+                        <tr className="bg-gray-50 text-gray-500 uppercase font-heading">
+                          <th className="py-2 px-4">Booking</th>
+                          <th className="py-2 px-4">Customer</th>
+                          <th className="py-2 px-4 hidden md:table-cell">Helmets</th>
+                          <th className="py-2 px-4">Total</th>
+                          <th className="py-2 px-4">Status</th>
                         </tr>
-                      ))}
-                    </tbody>
-                  </table>
+                      </thead>
+                      <tbody className="divide-y divide-gray-100">
+                        {recentBookings.map((b) => (
+                          <tr key={b.id} className="hover:bg-gray-50">
+                            <td className="py-2.5 px-4 font-mono font-bold text-[#1F2328]">{b.booking_no}</td>
+                            <td className="py-2.5 px-4 font-semibold">{b.customer_name}</td>
+                            <td className="py-2.5 px-4 hidden md:table-cell text-gray-600">
+                              {(b.helmets || []).map((h) => `${h.type_name} ${h.size} (${h.hours}h)`).join(', ')}
+                            </td>
+                            <td className="py-2.5 px-4 font-semibold">{formatPHP(money(b))}</td>
+                            <td className="py-2.5 px-4"><StatusBadge status={b.status} /></td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
                 )}
               </div>
 
@@ -2065,8 +2073,8 @@ export default function StaffAdminPortal({ user, onNotify }) {
                 </div>
               );
             })()}
-            <div className="bg-white rounded-card border border-gray-200 shadow-sm overflow-hidden">
-              <table className="w-full text-left border-collapse text-sm">
+            <div className="bg-white rounded-card border border-gray-200 shadow-sm overflow-x-auto">
+              <table className="w-full min-w-[640px] text-left border-collapse text-sm">
                 <thead>
                   <tr className="bg-gray-50 border-b border-gray-200 text-gray-600 font-heading text-xs uppercase">
                     <th className="py-3 px-4">Extra Item</th>
@@ -2270,7 +2278,7 @@ export default function StaffAdminPortal({ user, onNotify }) {
             </div>
             <div className="bg-white rounded-card border border-gray-200 p-5 shadow-sm text-xs text-gray-600 space-y-2">
               <h3 className="font-heading font-bold text-sm text-[#1F2328]">How fees are charged</h3>
-              <p><b>Late:</b> {formatPHP(catalog.settings?.late_fee_per_hour || 50)} per hour per helmet, after a {catalog.settings?.grace_minutes || 15}-minute grace period. Each helmet is checked against its own due time.</p>
+              <p><b>Late:</b> {formatPHP(catalog.settings?.late_fee_per_hour || 50)} per hour per helmet, after a {catalog.settings?.grace_minutes || 15}-minute grace period. Each helmet is checked against its own due time. A helmet's late fee never goes above its lost-helmet fee.</p>
               <p><b>Damage:</b> taken from the cash deposit at return (scratch, broken visor).</p>
               <p><b>Lost helmet:</b> the lost-helmet fee above is charged, and the unit is marked lost.</p>
               <p><b>Deposit:</b> cash deposit minus charges is refunded at return; an ID deposit is handed back.</p>
@@ -2667,8 +2675,8 @@ export default function StaffAdminPortal({ user, onNotify }) {
                 </form>
                 )}
 
-                <div className="bg-white rounded-card border border-gray-200 shadow-sm overflow-hidden">
-                  <table className="w-full text-left border-collapse text-sm">
+                <div className="bg-white rounded-card border border-gray-200 shadow-sm overflow-x-auto">
+                  <table className="w-full min-w-[560px] text-left border-collapse text-sm">
                     <thead>
                       <tr className="bg-gray-50 border-b border-gray-200 text-xs uppercase text-gray-600 font-heading">
                         <th className="py-3 px-4">Name</th>
@@ -2754,6 +2762,22 @@ export default function StaffAdminPortal({ user, onNotify }) {
                   />
                 </div>
               ))}
+              <div className="flex items-center justify-between border-b border-gray-100 pb-3">
+                <label htmlFor="demo-mode" className="text-sm font-semibold text-gray-700">
+                  Demo Mode
+                  <span className="block text-[11px] font-normal text-gray-500">
+                    Shows Load Worked Example, Demo HH-1042 and Reset Demo Data. Turn off when real customers use the site.
+                  </span>
+                </label>
+                <input
+                  id="demo-mode"
+                  type="checkbox"
+                  disabled={!canEdit}
+                  checked={String(editSettings.demo_mode ?? '1') === '1'}
+                  onChange={(e) => setEditSettings({ ...editSettings, demo_mode: e.target.checked ? '1' : '0' })}
+                  className="h-5 w-5 accent-[#FF6B00]"
+                />
+              </div>
               {canEdit && (
                 <button
                   type="button"
@@ -2804,7 +2828,7 @@ export default function StaffAdminPortal({ user, onNotify }) {
               <h3 className="font-heading font-bold text-sm text-[#1F2328]">Where these rules are used</h3>
               <p><b>Shop hours:</b> customers can only pick a pick-up time from {editSettings.open_time || '07:00'} to {editSettings.close_time || '21:00'}.</p>
               <p><b>Minimum hours:</b> every helmet must be rented for at least {editSettings.min_hours || 1} hour(s).</p>
-              <p><b>No-show:</b> staff can mark a booking as No-Show {editSettings.no_show_minutes || 30} minutes after the pick-up time.</p>
+              <p><b>No-show:</b> a booking not picked up {editSettings.no_show_minutes || 30} minutes after its pick-up time is marked No-Show automatically (an unconfirmed one is cancelled) and its helmets are released.</p>
               <p><b>GCash number:</b> shown to customers who pay by GCash.</p>
             </div>
           </aside>

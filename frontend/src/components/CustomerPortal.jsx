@@ -188,6 +188,8 @@ export default function CustomerPortal({
   const [notifications, setNotifications] = useState([]);
   const [ratingVal, setRatingVal] = useState(5);
   const [ratingComment, setRatingComment] = useState('');
+  // "Load Worked Example" is a defense helper: shown only while Demo mode is on (Shop Settings)
+  const demoOn = String(catalog.settings?.demo_mode ?? '1') === '1';
 
   const pickupAtStr = `${date} ${time}:00`;
   const todayStr = toDateStr(new Date());
@@ -202,6 +204,21 @@ export default function CustomerPortal({
     if (time < openT || time >= closeT) return `Pick-up must be during shop hours (${openT} – ${closeT}).`;
     return '';
   }, [date, time, catalog.settings]);
+
+  // Same rule the server checks: every helmet must be back before the shop closes that day
+  const returnProblemFor = (hrs) => {
+    const closeT = catalog.settings?.close_time || '21:00';
+    const when = new Date(`${date}T${time}:00`);
+    const close = new Date(`${date}T${closeT}:00`);
+    if (Number.isNaN(when.getTime()) || Number.isNaN(close.getTime())) return '';
+    const due = new Date(when.getTime() + hrs * 3600 * 1000);
+    if (due <= close) return '';
+    const maxH = Math.floor((close - when) / 3600000);
+    return maxH >= 1
+      ? `Return would be after closing (${fmt12(closeT)}). Choose ${maxH} ${maxH === 1 ? 'hr' : 'hrs'} or less, or an earlier pick-up time.`
+      : `Too close to closing time (${fmt12(closeT)}). Choose an earlier pick-up time.`;
+  };
+  const cartReturnProblem = returnProblemFor(Math.max(1, ...cartHelmets.map((h) => h.hours)));
 
   const loadCatalog = async () => {
     try {
@@ -355,6 +372,11 @@ export default function CustomerPortal({
 
   const addHelmetToCart = (helmetObj, size, qtyToAdd = 1, hrs = 3) => {
     const selectedSize = size || sizes[helmetObj.id] || 'M';
+    const lateReturn = returnProblemFor(hrs);
+    if (lateReturn) {
+      onNotify(lateReturn, 'error');
+      return;
+    }
     const maxAvail = helmetObj.availability?.[selectedSize] ?? 0;
     if (maxAvail <= 0) {
       onNotify(`${helmetObj.name} (${selectedSize}) is fully booked for this time slot.`, 'error');
@@ -494,8 +516,8 @@ export default function CustomerPortal({
       onNavigate?.('login');
       return;
     }
-    if (pickupProblem) {
-      onNotify(`${pickupProblem} Change the date or time on a helmet card.`, 'error');
+    if (pickupProblem || cartReturnProblem) {
+      onNotify(`${pickupProblem || cartReturnProblem} Change the date, time or hours on a helmet card.`, 'error');
       return;
     }
     setCheckoutStep('payment');
@@ -515,8 +537,8 @@ export default function CustomerPortal({
       onNotify('Please agree to the rental terms.', 'error');
       return;
     }
-    if (pickupProblem) {
-      onNotify(pickupProblem, 'error');
+    if (pickupProblem || cartReturnProblem) {
+      onNotify(pickupProblem || cartReturnProblem, 'error');
       return;
     }
     if (paymentMethod === 'gcash' && !gcashRef.trim()) {
@@ -824,12 +846,14 @@ export default function CustomerPortal({
                 Premium protection for quick city runs, passenger rides, and longer journeys. Every
                 helmet is inspected and sanitized.
               </p>
-              <button
-                onClick={applyWorkedExample}
-                className="inline-flex items-center gap-1.5 rounded-full bg-[#1c1e1b] px-4 py-2 text-xs font-extrabold text-white transition hover:bg-[#ff6b16]"
-              >
-                <Icon name="spark" size={15} /> Load Worked Example (Full-face M + Half-face L · ₱290)
-              </button>
+              {demoOn && (
+                <button
+                  onClick={applyWorkedExample}
+                  className="inline-flex items-center gap-1.5 rounded-full bg-[#1c1e1b] px-4 py-2 text-xs font-extrabold text-white transition hover:bg-[#ff6b16]"
+                >
+                  <Icon name="spark" size={15} /> Load Worked Example (Full-face M + Half-face L · ₱290)
+                </button>
+              )}
             </div>
           </div>
 
@@ -908,8 +932,8 @@ export default function CustomerPortal({
                             />
                           </label>
                         </div>
-                        {pickupProblem && (
-                          <p className="mt-1.5 rounded-lg bg-red-50 px-2.5 py-1.5 text-[11px] font-semibold text-red-600">{pickupProblem}</p>
+                        {(pickupProblem || returnProblemFor(cardHrs)) && (
+                          <p className="mt-1.5 rounded-lg bg-red-50 px-2.5 py-1.5 text-[11px] font-semibold text-red-600">{pickupProblem || returnProblemFor(cardHrs)}</p>
                         )}
                         <div className="mt-2 flex items-center justify-between rounded-xl border border-black/5 bg-[#f7f6f2] p-2.5 px-3.5">
                           <div>
@@ -1905,15 +1929,17 @@ export default function CustomerPortal({
             {myBookings.length === 0 ? (
               <div className="py-12 text-center">
                 <p className="text-sm text-black/55 mb-4">No bookings found for your account yet.</p>
-                <button
-                  onClick={() => {
-                    setShowBookingsModal(false);
-                    applyWorkedExample();
-                  }}
-                  className="rounded-xl bg-[#ff6b16] px-5 py-3 text-xs font-extrabold uppercase text-white"
-                >
-                  Load Worked Example (₱290)
-                </button>
+                {demoOn && (
+                  <button
+                    onClick={() => {
+                      setShowBookingsModal(false);
+                      applyWorkedExample();
+                    }}
+                    className="rounded-xl bg-[#ff6b16] px-5 py-3 text-xs font-extrabold uppercase text-white"
+                  >
+                    Load Worked Example (₱290)
+                  </button>
+                )}
               </div>
             ) : (
               <div className="mt-5 space-y-5">
@@ -1941,7 +1967,7 @@ export default function CustomerPortal({
                           Overdue! ({activeBooking.computed?.minutes_late} mins past due time)
                         </strong>
                         <span className="text-xs text-white/85">
-                          Accrued late fee: {formatPHP(activeBooking.computed?.estimated_late_fee)} (₱50/hr per helmet after 15-min grace)
+                          Accrued late fee: {formatPHP(activeBooking.computed?.estimated_late_fee)} (₱{catalog.settings?.late_fee_per_hour || 50}/hr per helmet after {catalog.settings?.grace_minutes || 15}-min grace, never more than the lost-helmet fee)
                         </span>
                       </div>
                     )}

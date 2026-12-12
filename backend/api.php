@@ -103,8 +103,9 @@ function getFullBooking(PDO $pdo, int $bookingId): ?array {
     $helmetCount = count($booking['helmets']);
 
     // Each helmet has its own hours -> its own due time and its own late minutes
-    $late = lateBreakdown($booking, $refTime, $graceMins);
+    $late = lateBreakdown($booking, $refTime, $graceMins, $lateFeePerHr);
     foreach ($booking['helmets'] as $i => $bh) {
+        $booking['helmets'][$i]['late_fee_capped'] = $late['lines'][$i]['late_fee_capped'];
         $booking['helmets'][$i]['due_at'] = $late['lines'][$i]['due_at'];
         $booking['helmets'][$i]['minutes_late'] = $late['lines'][$i]['minutes_late'];
         $booking['helmets'][$i]['late_hours'] = $late['lines'][$i]['late_hours'];
@@ -621,6 +622,15 @@ try {
                 jsonResponse(['error' => 'Enter the last 4 digits of your ID.'], 400);
             }
 
+            // Every helmet must be back before the shop closes on the pick-up day
+            $closeTs = strtotime(date('Y-m-d', $pickupTs) . ' ' . $closeT . ':00');
+            if ($pickupTs + ($hours * 3600) > $closeTs) {
+                $maxH = (int)floor(($closeTs - $pickupTs) / 3600);
+                jsonResponse(['error' => $maxH >= 1
+                    ? "The return time would be after closing ({$closeT}). Choose {$maxH} hour(s) or less, or an earlier pick-up time."
+                    : "That pick-up is too close to closing time ({$closeT}). Choose an earlier pick-up time."], 400);
+            }
+
             $pickupAt = date('Y-m-d H:i:s', $pickupTs);
             $dueAt = date('Y-m-d H:i:s', $pickupTs + ($hours * 3600));
 
@@ -974,6 +984,11 @@ try {
 
             $oldDue = $b['due_at'];
             $newDue = date('Y-m-d H:i:s', strtotime($oldDue) + ($extraHours * 3600));
+            $closeT = getSettings($pdo)['close_time'] ?? '21:00';
+            $closeTs = strtotime(date('Y-m-d', strtotime($b['pickup_at'])) . ' ' . $closeT . ':00');
+            if (strtotime($newDue) > $closeTs) {
+                jsonResponse(['error' => "Cannot extend past closing time ({$closeT}). Please return the helmet before the shop closes."], 400);
+            }
 
             // Check availability for the extension window
             $grouped = [];
@@ -1190,7 +1205,7 @@ try {
             $lateRate = (float)($settings['late_fee_per_hour'] ?? 50);
 
             // Late minutes are counted per helmet from its own due time (each helmet can have its own hours)
-            $late = lateBreakdown($b, $returnedTs, $graceMins);
+            $late = lateBreakdown($b, $returnedTs, $graceMins, $lateRate);
             $minsLate = $late['max_minutes_late'];
             $totalLateHours = $late['total_late_hours'];
 
@@ -1205,7 +1220,7 @@ try {
                     $ln = $late['lines'][$i];
                     if ($ln['late_hours'] > 0) {
                         $label = trim(($bh['type_name'] ?? 'Helmet') . ' ' . ($bh['unit_code'] ?? $bh['size']));
-                        $parts[] = "{$label}: {$ln['minutes_late']} mins late -> {$ln['late_hours']} hr";
+                        $parts[] = "{$label}: {$ln['minutes_late']} mins late -> {$ln['late_hours']} hr" . ($ln['late_fee_capped'] ? ' (capped at lost fee)' : '');
                     }
                 }
                 $pdo->prepare("
@@ -1611,7 +1626,10 @@ try {
             $me = requireRole($pdo, ['staff', 'admin']);
             if ($method === 'POST') {
                 $allowedKeys = ['late_fee_per_hour', 'grace_minutes', 'min_hours', 'no_show_minutes', 'open_time', 'close_time', 'gcash_number',
-                                'shop_address', 'shop_phone', 'shop_facebook'];
+                                'shop_address', 'shop_phone', 'shop_facebook', 'demo_mode'];
+                if (array_key_exists('demo_mode', $body['settings'] ?? []) && !in_array((string)$body['settings']['demo_mode'], ['0', '1'], true)) {
+                    jsonResponse(['error' => 'Demo mode must be on or off.'], 400);
+                }
                 foreach (['shop_address', 'shop_phone', 'gcash_number'] as $k) {
                     if (array_key_exists($k, $body['settings'] ?? []) && trim((string)$body['settings'][$k]) === '') {
                         jsonResponse(['error' => 'Shop address, phone and GCash number cannot be empty.'], 400);
@@ -1653,7 +1671,9 @@ try {
             requireRole($pdo, ['staff', 'admin']);
             $todayPrefix = date('Y-m-d');
 
-            $pickupsToday = (int)$pdo->query("SELECT COUNT(*) FROM bookings WHERE status IN ('pending', 'confirmed')")->fetchColumn();
+            $stmtToday = $pdo->prepare("SELECT COUNT(*) FROM bookings WHERE status IN ('pending', 'confirmed') AND pickup_at >= ? AND pickup_at < ?");
+            $stmtToday->execute([$todayPrefix . ' 00:00:00', date('Y-m-d', strtotime('+1 day')) . ' 00:00:00']);
+            $pickupsToday = (int)$stmtToday->fetchColumn();
             $activeRentals = (int)$pdo->query("SELECT COUNT(*) FROM bookings WHERE status = 'active'")->fetchColumn();
             $overdueCount = (int)$pdo->query("SELECT COUNT(*) FROM bookings WHERE status = 'overdue'")->fetchColumn();
             $availHelmets = (int)$pdo->query("SELECT COUNT(*) FROM helmet_units WHERE status = 'available'")->fetchColumn();
@@ -1704,6 +1724,9 @@ try {
             // Wipes the whole database -> Staff only (UI asks to confirm), POST only
             requireRole($pdo, ['staff']);
             if ($method !== 'POST') jsonResponse(['error' => 'Use POST.'], 405);
+            if ((getSettings($pdo)['demo_mode'] ?? '1') !== '1') {
+                jsonResponse(['error' => 'Demo mode is off. Turn it on in Shop Settings to reset the demo data.'], 403);
+            }
             if ($pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql') {
                 $schemaFile = dirname(__DIR__) . '/database/helmet_rental_schema.sql';
                 if (file_exists($schemaFile)) {

@@ -706,7 +706,10 @@ function getSettings(PDO $pdo): array {
         'gcash_number' => '09170000000',
         'shop_address' => 'Normal Road, Baliwasan, Zamboanga City',
         'shop_phone' => '0917 000 0000',
-        'shop_facebook' => 'facebook.com/HelmetHubPH'
+        'shop_facebook' => 'facebook.com/HelmetHubPH',
+        // '1' shows the defense helpers (Load Worked Example, Demo HH-1042, Reset Demo Data).
+        // Staff switch it off in Shop Settings when real customers use the site.
+        'demo_mode' => '1'
     ];
     foreach ($rows as $r) {
         $settings[$r['setting_key']] = $r['setting_value'];
@@ -724,8 +727,10 @@ function helmetDueTs(array $booking, array $bh): int {
     return strtotime($booking['due_at']) - $diffHours * 3600;
 }
 
-// Late fee is counted per helmet from ITS OWN due time (15-min grace, then every started hour)
-function lateBreakdown(array $booking, int $refTs, int $graceMins): array {
+// Late fee is counted per helmet from ITS OWN due time (15-min grace, then every started hour).
+// Cap: a helmet's late fee never goes above its lost-helmet fee (a rider never owes more for
+// being late than for losing the helmet), so pass $lateFeePerHr to apply the cap.
+function lateBreakdown(array $booking, int $refTs, int $graceMins, float $lateFeePerHr = 0): array {
     $lines = [];
     $totalLateHours = 0;
     $maxMinsLate = 0;
@@ -733,6 +738,15 @@ function lateBreakdown(array $booking, int $refTs, int $graceMins): array {
         $dueTs = helmetDueTs($booking, $bh);
         $mins = max(0, (int)floor(($refTs - $dueTs) / 60));
         $lateHrs = ($mins <= $graceMins) ? 0 : (int)ceil($mins / 60);
+        $capped = false;
+        $lostFee = (float)($bh['lost_fee'] ?? 0);
+        if ($lateFeePerHr > 0 && $lostFee > 0) {
+            $capHrs = (int)floor($lostFee / $lateFeePerHr);
+            if ($lateHrs > $capHrs) {
+                $lateHrs = $capHrs;
+                $capped = true;
+            }
+        }
         $totalLateHours += $lateHrs;
         $maxMinsLate = max($maxMinsLate, $mins);
         $lines[] = [
@@ -740,6 +754,7 @@ function lateBreakdown(array $booking, int $refTs, int $graceMins): array {
             'due_at' => date('Y-m-d H:i:s', $dueTs),
             'minutes_late' => $mins,
             'late_hours' => $lateHrs,
+            'late_fee_capped' => $capped,
         ];
     }
     return ['lines' => $lines, 'total_late_hours' => $totalLateHours, 'max_minutes_late' => $maxMinsLate];
@@ -748,6 +763,33 @@ function lateBreakdown(array $booking, int $refTs, int $graceMins): array {
 function syncOverdueBookings(PDO $pdo): void {
     $settings = getSettings($pdo);
     $grace = (int)($settings['grace_minutes'] ?? 15);
+
+    // Bookings nobody picked up: once pick-up time + no_show_minutes has passed, release the helmets.
+    // Confirmed -> no_show (the customer did not come). Pending -> cancelled (the shop never confirmed it).
+    $noShowMins = (int)($settings['no_show_minutes'] ?? 30);
+    $cutoff = date('Y-m-d H:i:s', time() - $noShowMins * 60);
+    $stale = $pdo->prepare("SELECT id, booking_no, customer_id, status FROM bookings WHERE status IN ('pending', 'confirmed') AND pickup_at < ?");
+    $stale->execute([$cutoff]);
+    foreach ($stale->fetchAll() as $s) {
+        $now = date('Y-m-d H:i:s');
+        $isNoShow = $s['status'] === 'confirmed';
+        $newStatus = $isNoShow ? 'no_show' : 'cancelled';
+        $reason = $isNoShow
+            ? "Automatically marked No-show (not picked up within {$noShowMins} mins of pick-up time)"
+            : "Automatically cancelled (not confirmed before the pick-up time passed)";
+        $upd = $pdo->prepare("UPDATE bookings SET status = ?, cancel_reason = ? WHERE id = ? AND status = ?");
+        $upd->execute([$newStatus, $reason, $s['id'], $s['status']]);
+        if ($upd->rowCount() === 0) continue;   // another request already handled it
+        $pdo->prepare("INSERT INTO booking_status_history (booking_id, status, note, changed_by, created_at) VALUES (?, ?, ?, NULL, ?)")
+            ->execute([$s['id'], $newStatus, $reason, $now]);
+        $pdo->prepare("INSERT INTO notifications (user_id, booking_id, title, message, is_read, created_at) VALUES (?, ?, ?, ?, 0, ?)")
+            ->execute([
+                $s['customer_id'], $s['id'],
+                ($isNoShow ? 'Booking No-show' : 'Booking Cancelled') . " ({$s['booking_no']})",
+                "Booking {$s['booking_no']}: {$reason}. Please book again if you still need a helmet.",
+                $now
+            ]);
+    }
 
     // A rental is overdue as soon as ANY of its helmets is past its own due time + grace
     // (the shortest helmet is due first: booking due_at minus (hours - shortest hours)).
@@ -796,9 +838,12 @@ function computeAvailableUnits(PDO $pdo, int $typeId, string $size, string $star
         JOIN bookings b ON b.id = bh.booking_id
         WHERE bh.helmet_type_id = ? AND bh.size = ?
           AND b.status IN ('pending', 'confirmed', 'active', 'overdue')
-          AND b.pickup_at < ? AND b.due_at > ?
+          AND b.pickup_at < ?
+          AND (b.due_at > ? OR (b.status IN ('active', 'overdue') AND b.due_at <= ?))
     ";
-    $params = [$typeId, $size, $end, $start];
+    // A helmet that is out and already past its due time is still with the customer,
+    // so it is not free for ANY window until it is returned.
+    $params = [$typeId, $size, $end, $start, date('Y-m-d H:i:s')];
     if ($excludeBookingId !== null) {
         $sqlOverlap .= " AND b.id != ?";
         $params[] = $excludeBookingId;

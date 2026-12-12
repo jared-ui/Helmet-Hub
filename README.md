@@ -147,6 +147,12 @@ In the app: sign in as **Staff**, then **Reset Demo Data (HH-1042)**. Or in the 
 - [x] **Owner (Admin) is view-only; Staff run the shop**: The owner sees every record but cannot change anything; only the owner adds staff accounts; staff handle bookings, helmets, prices and settings. Enforced in the React UI and in the PHP API from the **server-side session** (`403 Forbidden` for the owner, `401` if not signed in). Faking an `X-User-Role` header does nothing.
 - [x] **Each helmet can have its own duration**: e.g. 1 helmet for 2 hrs + 1 helmet for a friend for 1 hr in the same booking. Price = rate × that helmet's hours (`booking_helmets.hours`); `bookings.hours`/`due_at` = the longest helmet. Each helmet has its own due time, and the late fee is counted **per helmet** from its own due time (friend's helmet returned at the 2-hr mark = 60 min late → PHP 50).
 
+- [x] **Helmets still out are never double-booked**: an Active or Overdue helmet that is past its due time is counted as unavailable for every time slot until staff process its return.
+- [x] **Late fees are capped**: a helmet's late fee never goes above its lost-helmet fee (Full-face ₱1,000, Half-face ₱500, Open-face ₱250 by default), so a forgotten rental can not reach tens of thousands of pesos.
+- [x] **Every helmet is back before closing**: the pick-up time plus each helmet's hours must end by the shop's closing time (checked on the helmet card, at checkout, on the server, and when extending).
+- [x] **Stale bookings expire by themselves**: a Confirmed booking not picked up within the no-show time (default 30 min) becomes **No-show**; a Pending one becomes **Cancelled**. Their helmets are released and the customer is notified.
+- [x] **Demo Mode** (Shop Settings): on = shows Load Worked Example, Demo HH-1042 and Reset Demo Data for the defense; turn it off for real customers. Reset Demo Data is refused while it is off.
+
 ---
 
 ## Customer-facing pages (single shop)
