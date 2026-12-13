@@ -7,6 +7,9 @@ import { QRCodeSVG, StatusBadge, formatPHP, formatDateTime } from './components/
 import LegalModal from './components/LegalModal';
 import { printReceipt } from './components/receipt';
 import FeedbackModal from './components/FeedbackModal';
+import ThemeToggle from './components/ThemeToggle';
+import PasswordInput from './components/PasswordInput';
+import { PHONE_HINT, cleanPhone, phoneProblem, passwordProblem, cleanName, cleanMiddleInitial } from './validators';
 
 export default function App() {
   // Visitors start signed out so customers sign in or create an account, and staff/admin sign in with their credentials
@@ -42,6 +45,7 @@ export default function App() {
   const [authEmail, setAuthEmail] = useState('');
   const [authPhone, setAuthPhone] = useState('');
   const [authPassword, setAuthPassword] = useState('');
+  const [authPassword2, setAuthPassword2] = useState('');
   const [authError, setAuthError] = useState('');
   const [authPending, setAuthPending] = useState(false);
 
@@ -89,10 +93,45 @@ export default function App() {
 
   // On page load, ask the server who is really signed in (the PHP session is the source of truth;
   // localStorage is only a display cache and is replaced/cleared by this check)
+  // Signed-in account deactivated by the Owner -> sign out at once and say why
+  const kickedOut = (message) => {
+    saveSessionUser(null);
+    setRoute('login');
+    setAuthError(message || 'This account has been deactivated.');
+    showToast(message || 'This account has been deactivated.', 'error');
+  };
+  useEffect(() => {
+    const onDeactivated = (e) => kickedOut(e.detail);
+    window.addEventListener('helmethub-deactivated', onDeactivated);
+    return () => window.removeEventListener('helmethub-deactivated', onDeactivated);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  // While signed in, re-check the account every 20 seconds and when the tab is opened again
+  useEffect(() => {
+    if (!user) return undefined;
+    const check = () =>
+      apiRequest('me')
+        .then((res) => {
+          if (res.deactivated) kickedOut('This account has been deactivated. Please contact HelmetHub staff for help.');
+        })
+        .catch(() => {});
+    const timer = setInterval(check, 20000);
+    window.addEventListener('focus', check);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener('focus', check);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user?.id]);
+
   useEffect(() => {
     apiRequest('me')
       .then((res) => {
         const serverUser = res.user || null;
+        if (res.deactivated) {
+          kickedOut('This account has been deactivated. Please contact HelmetHub staff for help.');
+          return;
+        }
         saveSessionUser(serverUser);
         if (!serverUser) {
           setRoute((r) => (r === 'staff' || r === 'account' ? 'home' : r));
@@ -106,6 +145,17 @@ export default function App() {
 
   const [myFeedback, setMyFeedback] = useState([]);
   const [showFeedbackModal, setShowFeedbackModal] = useState(false);
+  const [editingFeedback, setEditingFeedback] = useState(null); // feedback being edited (null = writing new)
+  const deleteMyFeedback = async (f) => {
+    if (!window.confirm('Delete this feedback? It will be removed from the website, together with any reply from the shop.')) return;
+    try {
+      await apiRequest('my_feedback_edit', { method: 'POST', body: { sub_action: 'delete', feedback_id: f.id } });
+      showToast('Feedback deleted.', 'success');
+      loadMyFeedback();
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  };
   const loadMyFeedback = () =>
     apiRequest('my_feedback')
       .then((r) => setMyFeedback(r.feedback || []))
@@ -166,6 +216,15 @@ export default function App() {
           setAuthPending(false);
           return;
         }
+        const signupProblem =
+          phoneProblem(authPhone) ||
+          passwordProblem(authPassword) ||
+          (authPassword !== authPassword2 ? 'Passwords do not match.' : '');
+        if (signupProblem) {
+          setAuthError(signupProblem);
+          setAuthPending(false);
+          return;
+        }
         if (!agreeSignup) {
           setAuthError('Please agree to the Rental Terms and Privacy Notice.');
           setAuthPending(false);
@@ -191,7 +250,9 @@ export default function App() {
         setAuthMiddleInitial('');
         setAuthSuffix('');
         setAuthGender('');
+        setAuthPhone('');
         setAuthPassword('');
+        setAuthPassword2('');
         setRoute('account');
         showToast(`Account created! Welcome to HelmetHub, ${newUser.full_name}.`, 'success');
       }
@@ -206,7 +267,8 @@ export default function App() {
   const handleResetPassword = async (e) => {
     e.preventDefault();
     setAuthError('');
-    if (resetPass.length < 8) return setAuthError('New password must be at least 8 characters.');
+    const weak = passwordProblem(resetPass);
+    if (weak) return setAuthError(weak);
     if (resetPass !== resetPass2) return setAuthError('The two new passwords do not match.');
     setAuthPending(true);
     try {
@@ -229,6 +291,8 @@ export default function App() {
 
   const handleSaveProfile = async (e) => {
     e.preventDefault();
+    const bad = phoneProblem(profileForm.phone);
+    if (bad) return showToast(bad, 'error');
     try {
       const res = await apiRequest('update_profile', { method: 'POST', body: profileForm });
       saveSessionUser({ ...user, ...res.user });
@@ -241,7 +305,8 @@ export default function App() {
 
   const handleChangePassword = async (e) => {
     e.preventDefault();
-    if (pwForm.next.length < 8) return showToast('New password must be at least 8 characters.', 'error');
+    const weak = passwordProblem(pwForm.next);
+    if (weak) return showToast(weak, 'error');
     if (pwForm.next !== pwForm.confirm) return showToast('The two new passwords do not match.', 'error');
     try {
       await apiRequest('change_password', {
@@ -259,10 +324,31 @@ export default function App() {
   // =====================================================================
   // 1. LOGIN & SIGNUP FULL-PAGE SCREEN (Exact Figma Make (Copy) (2).make UI)
   // =====================================================================
+  // Pop-up message (toast), shown on every page: sign-in, account, staff console and the shop
+  const toastView = toast && (
+    <div
+      role="status"
+      className="fixed top-20 right-4 z-[70] max-w-md bg-[#151614] text-white border-l-4 border-[#ff6b16] px-4 py-3 rounded-2xl shadow-2xl flex items-center justify-between gap-3"
+    >
+      <div className="flex items-center gap-2 text-xs sm:text-sm font-semibold">
+        {toast.type === 'error' ? (
+          <AlertCircle className="w-4 h-4 text-red-500 shrink-0" />
+        ) : (
+          <CheckCircle2 className="w-4 h-4 text-[#ff6b16] shrink-0" />
+        )}
+        <span>{toast.message}</span>
+      </div>
+      <button onClick={() => setToast(null)} className="text-white/50 hover:text-white" aria-label="Close message">
+        <X className="w-4 h-4" />
+      </button>
+    </div>
+  );
+
   if (route === 'login' || route === 'signup') {
     const isSignup = route === 'signup';
     return (
       <main className="auth-shell">
+        {toastView}
         <div className="auth-grid" aria-hidden="true" />
         <div className="relative z-10 w-full max-w-md">
           <button
@@ -305,7 +391,9 @@ export default function App() {
                       type="text"
                       required
                       value={authLastName}
-                      onChange={(e) => setAuthLastName(e.target.value)}
+                      onChange={(e) => setAuthLastName(cleanName(e.target.value))}
+                      maxLength={60}
+                      autoComplete="family-name"
                       placeholder="Dela Cruz"
                       className="w-full rounded-xl border border-white/15 bg-black/20 px-4 py-3.5 text-sm text-white outline-none transition placeholder:text-white/25 focus:border-[#ff6b16] focus:ring-2 focus:ring-[#ff6b16]/20"
                     />
@@ -319,7 +407,9 @@ export default function App() {
                       type="text"
                       required
                       value={authFirstName}
-                      onChange={(e) => setAuthFirstName(e.target.value)}
+                      onChange={(e) => setAuthFirstName(cleanName(e.target.value))}
+                      maxLength={60}
+                      autoComplete="given-name"
                       placeholder="Juan"
                       className="w-full rounded-xl border border-white/15 bg-black/20 px-4 py-3.5 text-sm text-white outline-none transition placeholder:text-white/25 focus:border-[#ff6b16] focus:ring-2 focus:ring-[#ff6b16]/20"
                     />
@@ -328,14 +418,15 @@ export default function App() {
                   <div className="grid grid-cols-2 gap-4">
                     <label className="block">
                       <span className="mb-2 block text-xs font-extrabold uppercase tracking-[0.1em] text-white/60">
-                        M.I.
+                        M.I. <span className="font-semibold normal-case text-white/35">(Optional)</span>
                       </span>
                       <input
                         type="text"
-                        maxLength={5}
+                        maxLength={2}
                         value={authMiddleInitial}
-                        onChange={(e) => setAuthMiddleInitial(e.target.value)}
-                        placeholder="A."
+                        onChange={(e) => setAuthMiddleInitial(cleanMiddleInitial(e.target.value))}
+                        placeholder="A"
+                        autoComplete="additional-name"
                         className="w-full rounded-xl border border-white/15 bg-black/20 px-4 py-3.5 text-sm text-white outline-none transition placeholder:text-white/25 focus:border-[#ff6b16] focus:ring-2 focus:ring-[#ff6b16]/20"
                       />
                     </label>
@@ -348,7 +439,7 @@ export default function App() {
                         type="text"
                         maxLength={15}
                         value={authSuffix}
-                        onChange={(e) => setAuthSuffix(e.target.value)}
+                        onChange={(e) => setAuthSuffix(cleanName(e.target.value))}
                         placeholder="Jr., Sr., III"
                         className="w-full rounded-xl border border-white/15 bg-black/20 px-4 py-3.5 text-sm text-white outline-none transition placeholder:text-white/25 focus:border-[#ff6b16] focus:ring-2 focus:ring-[#ff6b16]/20"
                       />
@@ -385,15 +476,24 @@ export default function App() {
 
                   <label className="block">
                     <span className="mb-2 block text-xs font-extrabold uppercase tracking-[0.1em] text-white/60">
-                      Mobile phone
+                      Mobile number
                     </span>
                     <input
-                      type="text"
+                      type="tel"
+                      inputMode="numeric"
+                      required
+                      maxLength={11}
+                      pattern="09[0-9]{9}"
+                      title="${PHONE_HINT}"
+                      autoComplete="tel-national"
                       value={authPhone}
-                      onChange={(e) => setAuthPhone(e.target.value)}
-                      placeholder="0917xxxxxxx"
-                      className="w-full rounded-xl border border-white/15 bg-black/20 px-4 py-3.5 text-sm text-white outline-none transition placeholder:text-white/25 focus:border-[#ff6b16] focus:ring-2 focus:ring-[#ff6b16]/20"
+                      onChange={(e) => setAuthPhone(cleanPhone(e.target.value))}
+                      placeholder="09171234567"
+                      className="w-full rounded-xl border border-white/15 bg-black/20 px-4 py-3.5 text-sm text-white outline-none transition placeholder:text-white/25 focus:border-[#ff6b16] focus:ring-2 focus:ring-[#ff6b16]/20 font-mono tracking-wider"
                     />
+                    <span className={`mt-1.5 block text-xs ${authPhone.length === 11 && !phoneProblem(authPhone) ? 'text-emerald-400' : 'text-white/45'}`}>
+                      {authPhone.length === 11 && !phoneProblem(authPhone) ? '✓ Valid mobile number' : `${PHONE_HINT} · ${authPhone.length}/11`}
+                    </span>
                   </label>
                 </>
               )}
@@ -416,16 +516,36 @@ export default function App() {
                 <span className="mb-2 block text-xs font-extrabold uppercase tracking-[0.1em] text-white/60">
                   Password
                 </span>
-                <input
-                  type="password"
-                  required
-                  minLength={isSignup ? 8 : undefined}
+                <PasswordInput
+                  key={isSignup ? 'signup-pw' : 'login-pw'}
                   value={authPassword}
                   onChange={(e) => setAuthPassword(e.target.value)}
-                  placeholder={isSignup ? 'Create a password (min 8 characters)' : 'Enter your password'}
+                  placeholder={isSignup ? 'Create a password' : 'Enter your password'}
+                  autoComplete={isSignup ? 'new-password' : 'current-password'}
+                  showHint={isSignup}
                   className="w-full rounded-xl border border-white/15 bg-black/20 px-4 py-3.5 text-sm text-white outline-none transition placeholder:text-white/25 focus:border-[#ff6b16] focus:ring-2 focus:ring-[#ff6b16]/20"
                 />
               </label>
+
+              {isSignup && (
+                <label className="block">
+                  <span className="mb-2 block text-xs font-extrabold uppercase tracking-[0.1em] text-white/60">
+                    Confirm password
+                  </span>
+                  <PasswordInput
+                    value={authPassword2}
+                    onChange={(e) => setAuthPassword2(e.target.value)}
+                    placeholder="Type it again"
+                    autoComplete="new-password"
+                    className="w-full rounded-xl border border-white/15 bg-black/20 px-4 py-3.5 text-sm text-white outline-none transition placeholder:text-white/25 focus:border-[#ff6b16] focus:ring-2 focus:ring-[#ff6b16]/20"
+                  />
+                  {authPassword2 && (
+                    <span className={`mt-1.5 block text-xs ${authPassword2 === authPassword ? 'text-emerald-400' : 'text-[#ff995f]'}`}>
+                      {authPassword2 === authPassword ? '✓ Passwords match' : 'Passwords do not match yet'}
+                    </span>
+                  )}
+                </label>
+              )}
 
               {!isSignup && (
                 <div className="-mt-2 text-right">
@@ -493,6 +613,8 @@ export default function App() {
                 type="button"
                 onClick={() => {
                   setAuthError('');
+                  setAuthPassword('');
+                  setAuthPassword2('');
                   setRoute(isSignup ? 'login' : 'signup');
                 }}
                 className="font-bold text-[#ff7a2b] hover:text-[#ff995f]"
@@ -520,6 +642,7 @@ export default function App() {
     const labelCls = 'mb-2 block text-xs font-extrabold uppercase tracking-[0.1em] text-white/60';
     return (
       <main className="auth-shell">
+        {toastView}
         <div className="auth-grid" aria-hidden="true" />
         <div className="relative z-10 w-full max-w-md">
           <button
@@ -569,11 +692,11 @@ export default function App() {
               </label>
               <label className="block">
                 <span className={labelCls}>New password</span>
-                <input type="password" required minLength={8} autoComplete="new-password" value={resetPass} onChange={(e) => setResetPass(e.target.value)} placeholder="At least 8 characters" className={inputCls} />
+                <PasswordInput value={resetPass} onChange={(e) => setResetPass(e.target.value)} placeholder="Create a new password" autoComplete="new-password" showHint className={inputCls} />
               </label>
               <label className="block">
                 <span className={labelCls}>Confirm new password</span>
-                <input type="password" required minLength={8} autoComplete="new-password" value={resetPass2} onChange={(e) => setResetPass2(e.target.value)} placeholder="Type it again" className={inputCls} />
+                <PasswordInput value={resetPass2} onChange={(e) => setResetPass2(e.target.value)} placeholder="Type it again" autoComplete="new-password" className={inputCls} />
               </label>
               {authError && (
                 <p className="rounded-xl border border-red-300/20 bg-red-400/10 px-4 py-3 text-sm text-red-100" role="alert">
@@ -616,7 +739,17 @@ export default function App() {
     return (
       <main className="min-h-screen bg-[#f4f3ef] px-5 py-8 text-[#171815] sm:py-12 lg:px-10">
         <LegalModal doc={legalDoc} settings={shopSettings} onClose={() => setLegalDoc(null)} />
-        <FeedbackModal open={showFeedbackModal} onClose={() => setShowFeedbackModal(false)} onSubmitted={loadMyFeedback} onNotify={showToast} />
+        <FeedbackModal
+          open={showFeedbackModal}
+          editing={editingFeedback}
+          onClose={() => {
+            setShowFeedbackModal(false);
+            setEditingFeedback(null);
+          }}
+          onSubmitted={loadMyFeedback}
+          onNotify={showToast}
+        />
+        {toastView}
         <div className="mx-auto max-w-6xl space-y-8">
           <div className="flex items-center justify-between">
             <button
@@ -633,6 +766,7 @@ export default function App() {
             </button>
 
             <div className="flex items-center gap-2.5">
+              <ThemeToggle className="border-black/15 hover:border-[#ff6b16]" />
               <button
                 onClick={() => setRoute('home')}
                 className="rounded-full border border-black/15 px-4 py-2.5 text-sm font-bold transition hover:border-[#ff6b16]"
@@ -760,7 +894,10 @@ export default function App() {
                   <h2 className="text-2xl font-extrabold">My Feedback ({myFeedback.length})</h2>
                   <button
                     type="button"
-                    onClick={() => setShowFeedbackModal(true)}
+                    onClick={() => {
+                      setEditingFeedback(null);
+                      setShowFeedbackModal(true);
+                    }}
                     className="rounded-full bg-[#ff6b16] px-4 py-2 text-xs font-extrabold text-white hover:bg-[#e95608]"
                   >
                     ✎ Write feedback
@@ -782,6 +919,7 @@ export default function App() {
                           <span className="text-xs text-black/45">
                             {f.booking_no ? `Rental ${f.booking_no} · ` : ''}
                             {formatDateTime(f.created_at)}
+                            {f.updated_at && <span title={`Edited ${formatDateTime(f.updated_at)}`}> · Edited</span>}
                             {Number(f.is_hidden) === 1 && <b className="ml-2 text-red-600">Hidden by staff</b>}
                           </span>
                         </div>
@@ -796,6 +934,25 @@ export default function App() {
                         ) : (
                           <p className="mt-2 text-xs text-black/40">Waiting for a reply from the shop.</p>
                         )}
+                        <div className="mt-3 flex gap-2 border-t border-black/8 pt-3">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingFeedback(f);
+                              setShowFeedbackModal(true);
+                            }}
+                            className="inline-flex items-center gap-1.5 rounded-full border border-black/15 px-3.5 py-1.5 text-xs font-bold transition hover:border-[#ff6b16] hover:text-[#e95608]"
+                          >
+                            ✎ Edit
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => deleteMyFeedback(f)}
+                            className="inline-flex items-center gap-1.5 rounded-full border border-black/15 px-3.5 py-1.5 text-xs font-bold text-red-600 transition hover:border-red-300 hover:bg-red-50"
+                          >
+                            🗑 Delete
+                          </button>
+                        </div>
                       </div>
                     ))}
                   </div>
@@ -859,9 +1016,14 @@ export default function App() {
                           type={f.type}
                           required
                           value={profileForm[f.k]}
-                          onChange={(e) => setProfileForm({ ...profileForm, [f.k]: e.target.value })}
+                          onChange={(e) => {
+                            const v = e.target.value;
+                            setProfileForm({ ...profileForm, [f.k]: f.k === 'phone' ? cleanPhone(v) : f.k === 'full_name' ? cleanName(v) : v });
+                          }}
+                          {...(f.k === 'phone' ? { inputMode: 'numeric', maxLength: 11, pattern: '09[0-9]{9}', title: PHONE_HINT, placeholder: '09171234567' } : {})}
                           className="mt-1 w-full rounded-lg border border-black/15 px-3 py-2 text-sm outline-none focus:border-[#ff6b16]"
                         />
+                        {f.k === 'phone' && <span className="mt-1 block text-[11px] text-black/45">{PHONE_HINT}</span>}
                       </label>
                     ))}
                     <div className="flex gap-2 pt-1">
@@ -891,19 +1053,25 @@ export default function App() {
                     <form onSubmit={handleChangePassword} className="space-y-2.5">
                       {[
                         { k: 'current', label: 'Current password', ac: 'current-password' },
-                        { k: 'next', label: 'New password (min 8)', ac: 'new-password' },
+                        { k: 'next', label: 'New password', ac: 'new-password', hint: true },
                         { k: 'confirm', label: 'Confirm new password', ac: 'new-password' },
                       ].map((f) => (
                         <label key={f.k} className="block">
                           <span className="text-[11px] font-bold uppercase tracking-wider text-black/45">{f.label}</span>
-                          <input
-                            type="password"
-                            required
-                            autoComplete={f.ac}
-                            value={pwForm[f.k]}
-                            onChange={(e) => setPwForm({ ...pwForm, [f.k]: e.target.value })}
-                            className="mt-1 w-full rounded-lg border border-black/15 px-3 py-2 text-sm outline-none focus:border-[#ff6b16]"
-                          />
+                          <div className="mt-1">
+                            <PasswordInput
+                              autoComplete={f.ac}
+                              value={pwForm[f.k]}
+                              onChange={(e) => setPwForm({ ...pwForm, [f.k]: e.target.value })}
+                              placeholder=""
+                              showHint={!!f.hint}
+                              hintClassName="text-black/45"
+                              okClassName="text-emerald-700"
+                              missingClassName="text-[#e95608]"
+                              eyeClassName="text-black/40 hover:text-black"
+                              className="w-full rounded-lg border border-black/15 px-3 py-2 text-sm outline-none focus:border-[#ff6b16]"
+                            />
+                          </div>
                         </label>
                       ))}
                       <div className="flex gap-2 pt-1">
@@ -943,8 +1111,8 @@ export default function App() {
   // =====================================================================
   if (route === 'staff' && user && (user.role === 'admin' || user.role === 'staff')) {
     return (
-      <div className="min-h-screen flex flex-col bg-[#f4f3ef] text-[#171815]">
-        <header className="h-16 bg-[#151614] text-white sticky top-0 z-40 px-4 md:px-6 flex items-center justify-between shadow-md no-print">
+      <div className="hh-staff min-h-screen flex flex-col bg-[#f4f3ef] text-[#171815]">
+        <header className="hh-topbar h-16 bg-[#151614] text-white sticky top-0 z-40 px-4 md:px-6 flex items-center justify-between shadow-md no-print">
           <div className="flex items-center space-x-3">
             <span className="grid size-8 place-items-center rounded-full bg-[#ff6b16]">
               <Shield className="w-4 h-4 text-white" />
@@ -961,6 +1129,7 @@ export default function App() {
             <span className="hidden sm:inline text-xs text-white/70">
               Signed in as <strong>{user.email}</strong>
             </span>
+            <ThemeToggle className="border-white/20 text-white hover:bg-white/10" />
             <button
               onClick={handleLogout}
               className="whitespace-nowrap text-xs font-bold bg-white/10 hover:bg-red-600 text-white px-4 py-2 rounded-full border border-white/20 flex items-center gap-1.5 transition"
@@ -971,21 +1140,7 @@ export default function App() {
           </div>
         </header>
 
-        {toast && (
-          <div className="fixed top-20 right-4 z-50 max-w-md bg-[#151614] text-white border-l-4 border-[#ff6b16] px-4 py-3 rounded-2xl shadow-2xl flex items-center justify-between gap-3">
-            <div className="flex items-center gap-2 text-xs sm:text-sm font-semibold">
-              {toast.type === 'error' ? (
-                <AlertCircle className="w-4 h-4 text-red-500 shrink-0" />
-              ) : (
-                <CheckCircle2 className="w-4 h-4 text-[#ff6b16] shrink-0" />
-              )}
-              <span>{toast.message}</span>
-            </div>
-            <button onClick={() => setToast(null)} className="text-white/50 hover:text-white">
-              <X className="w-4 h-4" />
-            </button>
-          </div>
-        )}
+        {toastView}
 
         <div className="flex-1">
           <StaffAdminPortal user={user} onNotify={showToast} />
@@ -999,21 +1154,7 @@ export default function App() {
   // =====================================================================
   return (
     <div className="min-h-screen flex flex-col bg-[#f4f3ef] text-[#171815]">
-      {toast && (
-        <div className="fixed top-20 right-4 z-50 max-w-md bg-[#151614] text-white border-l-4 border-[#ff6b16] px-4 py-3 rounded-2xl shadow-2xl flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2 text-xs sm:text-sm font-semibold">
-            {toast.type === 'error' ? (
-              <AlertCircle className="w-4 h-4 text-red-500 shrink-0" />
-            ) : (
-              <CheckCircle2 className="w-4 h-4 text-[#ff6b16] shrink-0" />
-            )}
-            <span>{toast.message}</span>
-          </div>
-          <button onClick={() => setToast(null)} className="text-white/50 hover:text-white">
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-      )}
+      {toastView}
 
       <CustomerPortal
         user={user?.role === 'customer' ? user : null}

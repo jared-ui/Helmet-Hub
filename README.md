@@ -9,18 +9,18 @@ Complete full-stack implementation of the **Motorcycle Helmet Rental System** (`
 ```text
 Helmet/
 ├── backend/
-│   ├── config.php                     # PDO connection (MySQL helmet_rental + automatic SQLite fallback & seeding)
+│   ├── config.php                     # PDO connection (MySQL rental_helmet + automatic SQLite fallback & seeding)
 │   ├── api.php                        # Complete REST API controller (availability, checkout, QR pick-up, return & fee calculator)
 │   └── index.php                      # Entry router for PHP built-in server
 ├── database/
-│   ├── helmet_rental_schema.sql       # 15 tables + 6 views + seed data (3 types, 1,200 units (100 per type per size), 6 extras, 1 admin, 2 staff, 5 customers)
+│   ├── rental_helmet_schema.sql       # 15 tables + 6 views + seed data (3 types, 120 units (10 per type per size), 6 extras, 1 admin, 1 staff, 5 customers)
 │   └── helmet_queries.sql             # Ready-made demo queries for the terminal / Workbench
 ├── frontend/
 │   ├── src/
 │   │   ├── api.js                     # API client connected to PHP backend
 │   │   ├── App.jsx                    # Top navigation bar, Login & Sign Up (session checked with `me` on load)
 │   │   └── components/
-│   │       ├── CustomerPortal.jsx     # Customer website (Browse & availability, worked example preset, Checkout, QR & Timeline, 5-star rating)
+│   │       ├── CustomerPortal.jsx     # Customer website (Browse & availability, Checkout, QR & Timeline, 5-star rating)
 │   │       ├── StaffAdminPortal.jsx   # Staff console + view-only Owner console (Dashboard, 5-step Pick-up, Return & Fee Calculator, Helmets QR, Extras, Pricing, Staff, Settings, Reports)
 │   │       └── QRCodeSVG.jsx          # Offline QR Code SVG generator, Helmet SVG illustrations & status badges
 │   ├── index.html
@@ -53,7 +53,7 @@ npm run dev
 
 3. Open **http://localhost:5173** in your browser.
 
-> **Database Note:** If XAMPP MySQL is running, `backend/config.php` automatically connects to MySQL (`helmet_rental`) and imports `database/helmet_rental_schema.sql`. If MySQL is not running, it automatically initializes a local SQLite database (`backend/storage/helmet_rental.sqlite`) with all 15 tables and seed data so the project works immediately out of the box!
+> **Database Note:** If XAMPP MySQL is running, `backend/config.php` automatically connects to MySQL (`rental_helmet`) and imports `database/rental_helmet_schema.sql`. If MySQL is not running, it automatically initializes a local SQLite database (`backend/storage/helmet_rental.sqlite`) with all 15 tables and seed data so the project works immediately out of the box!
 
 ---
 
@@ -63,11 +63,12 @@ Passwords are stored only as **bcrypt hashes**. There are no hardcoded or "maste
 
 | Role | Name | Email | Password |
 | :--- | :--- | :--- | :--- |
-| **Admin (Owner)** | Jasmir Saddalani | `admin@gmail.com` | `admin123` |
+| **Admin (Owner)** | Jared Tuason | `admin@gmail.com` | `admin123` |
 | **Staff** | Marco Reyes | `staff@gmail.com` | `staff123` |
-| **Staff** | Elena Santos | `elena@helmethub.test` | `staff123` |
 | **Customer** | Rosa Dela Cruz | `rosa@gmail.com` | `password123` |
 | Customers | Carlo, Angela, Miguel, Patricia | `carlo@example.test` … | `password123` |
+
+> These demo passwords were created before the password rules. **New** passwords (sign-up, reset, change, new staff) must have 8+ characters with an uppercase letter, a lowercase letter, a number and a symbol (e.g. `Helmet#2026`). Mobile numbers must be 11 digits starting with 09.
 
 New sign-ups and new staff accounts need a password of **at least 8 characters**.
 
@@ -81,7 +82,7 @@ New sign-ups and new staff accounts need a password of **at least 8 characters**
   - Public: `catalog`, `login`, `register`, `reset_password` (needs a reset code from staff), `public_reviews` (anyone can read feedback and replies)
   - Any signed-in user: `me`, `logout`, `update_profile`, `change_password`, `create_booking`, `bookings`, `booking`, `cancel_booking`, `extend_booking`, `submit_feedback`, `notifications`. Customers only ever see or change **their own** bookings.
   - **Owner (admin) = view-only:** can open every page (`bookings`, `booking`, `units`, `extras_manage`, `staff_manage`, `settings_manage`, `dashboard_stats`, `catalog`) but **every change returns `403`**, except two: the owner **adds new staff accounts** (`staff_manage`) and **replies to customer feedback** (`feedback_manage` reply). Checked once at the top of `api.php`.
-  - **Staff** do all the work: `confirm_booking`, `pickup_booking`, `return_booking`, `units`, `extras_manage`, `pricing_manage`, `settings_manage`, `reset_demo_worked_example`, `reset_code`, `feedback_manage` (reply + hide spam). Staff can see the staff list but cannot add staff (`403`).
+  - **Staff** do all the work: `confirm_booking`, `pickup_booking`, `return_booking`, `units`, `extras_manage`, `pricing_manage`, `settings_manage`, `reset_code`, `feedback_manage` (reply + hide spam). Staff can see the staff list but cannot add staff (`403`).
   - Staff accounts have exactly **one role: staff** (new accounts are always created as `staff`; the staff list shows staff only).
 - **Wrong passwords:** 5 wrong passwords in a row lock that account for 15 minutes (`users.failed_logins`, `users.locked_until`).
 - **Forgot password (no email needed):** the customer shows a valid ID at the shop, staff open **Customers → Reset code**, and the customer enters the 6-digit code on **Forgot password?**. The code is stored hashed, works once, expires in 30 minutes, and is cancelled after 5 wrong tries.
@@ -94,7 +95,7 @@ New sign-ups and new staff accounts need a password of **at least 8 characters**
 
 ## MySQL: Terminal, Workbench & ER Diagram
 
-The app uses **XAMPP MySQL (MariaDB)** on `127.0.0.1:3306`, user `root`, no password, database **`helmet_rental`**.
+The app uses **XAMPP MySQL (MariaDB)** on `127.0.0.1:3306`, user `root`, no password, database **`rental_helmet`**.
 Start it from the **XAMPP Control Panel → MySQL → Start** (or `start-dev.bat` starts it for you).
 
 ### Terminal (`mysql -u root`)
@@ -103,7 +104,7 @@ mpp\mysql\bin` is on your user PATH, so in a **new** terminal:
 
 ```sql
 mysql -u root
-USE helmet_rental;
+USE rental_helmet;
 SHOW FULL TABLES;              -- 15 tables + 6 views
 SELECT * FROM v_bookings;      -- every booking with customer names & totals
 SELECT * FROM v_booking_items; -- helmets + extras inside each booking
@@ -115,33 +116,32 @@ SELECT * FROM v_users;         -- accounts without password hashes
 
 Tip: end a query with `\G` instead of `;` to show wide rows vertically.
 More ready-made queries are in **`database/helmet_queries.sql`**. Run them all with:
-`mysql -u root -t helmet_rental < database\helmet_queries.sql`
+`mysql -u root -t rental_helmet < database\helmet_queries.sql`
 
 ### MySQL Workbench: see the data
-1. Open Workbench and click the saved connection **Local XAMPP (helmet_rental)** (root @ 127.0.0.1:3306).
+1. Open Workbench and click the saved connection **Local XAMPP (rental_helmet)** (root @ 127.0.0.1:3306).
    (If it says the server version is "not supported", click **Continue Anyway**. MariaDB works fine.)
-2. In the left **Schemas** panel, expand `helmet_rental` → **Tables** / **Views**. Right-click a table → **Select Rows** to see the data in a grid.
+2. In the left **Schemas** panel, expand `rental_helmet` → **Tables** / **Views**. Right-click a table → **Select Rows** to see the data in a grid.
 3. **File → Open SQL Script** → `database/helmet_queries.sql`, click a query, press **Ctrl+Enter**.
 
 ### MySQL Workbench: ER diagram (model)
-1. **Database → Reverse Engineer…** (Ctrl+R) → choose the **Local XAMPP (helmet_rental)** connection → Next.
-2. Tick **helmet_rental** → Next → keep "Import MySQL Table Objects" (and Views) → **Execute** → Finish.
+1. **Database → Reverse Engineer…** (Ctrl+R) → choose the **Local XAMPP (rental_helmet)** connection → Next.
+2. Tick **rental_helmet** → Next → keep "Import MySQL Table Objects" (and Views) → **Execute** → Finish.
 3. Workbench opens the **EER Diagram**: all 15 tables with their foreign-key lines (users → bookings → booking_helmets → helmet_units, …).
-   Use **Arrange → Auto-Layout** to tidy it, then **File → Save Model As…** → `database/helmet_rental_model.mwb`.
+   Use **Arrange → Auto-Layout** to tidy it, then **File → Save Model As…** → `database/rental_helmet_model.mwb`.
 4. To put it in your paper: **File → Export → Export as PNG / PDF**.
 
-### Reset to the fresh demo data
-In the app: sign in as **Staff**, then **Reset Demo Data (HH-1042)**. Or in the terminal:
-`mysql -u root < database\helmet_rental_schema.sql`
-(⚠ both erase every booking and account and reload the seed data.)
+### Reset to the fresh seed data
+In the terminal: `mysql -u root < database\rental_helmet_schema.sql`
+(⚠ this erases every booking and account and reloads the seed data.)
 
 ---
 ## Test & Defense Checklist Verification
 
-- [x] **Seed 3 helmet types, 1,200 units (100 of each size S, M, L, XL per type), 6 extras, 1 admin, 2 staff, 5 customers**
-- [x] **Booking total matches the worked example**: Click **"Load Worked Example (₱290)"** in the Customer Portal (`Full-face M 3h = 150` + `Half-face L 3h = 120` + `Balaclava 10` + `Gloves 10` = **PHP 290**, Cash deposit **PHP 1,500**). Current rates: Full-face ₱50/hr, Half-face ₱40/hr, Open-face ₱30/hr, every extra ₱10. (The original PDF used ₱150 / ₱75 / ₱50 and ₱50 extras = PHP 775.)
+- [x] **Seed 3 helmet types, 120 units (10 of each size S, M, L, XL per type), 6 extras, 1 admin, 2 staff, 5 customers**
+- [x] **Booking total matches the worked example**: Add to the cart in the Customer Portal (`Full-face M 3h = 150` + `Half-face L 3h = 120` + `Balaclava 10` + `Gloves 10` = **PHP 290**, Cash deposit **PHP 1,500**). Current rates: Full-face ₱50/hr, Half-face ₱40/hr, Open-face ₱30/hr, every extra ₱10. (The original PDF used ₱150 / ₱75 / ₱50 and ₱50 extras = PHP 775.)
 - [x] **A fully booked size cannot be booked again for an overlapping time**: Real-time overlap query (`available/rented units minus overlapping bookings`).
-- [x] **Return 50 minutes late on 2 helmets gives PHP 100 late fee; 10 minutes late gives none**: In **Staff Panel → Return & Fees**, use the **Defense Return Time Tester** buttons (`10m Late = PHP 0` inside 15-min grace period; `50m Late = 1 hr × 2 helmets × PHP 50 = PHP 100`).
+- [x] **Return 50 minutes late on 2 helmets gives PHP 100 late fee; 10 minutes late gives none**: The return time is always the server's real clock (it cannot be back-dated): `10 min late = PHP 0` inside the 15-min grace period; `50 min late = 1 hr × 2 helmets × PHP 50 = PHP 100`.
 - [x] **Lost full-face charges PHP 1,000 and removes the unit from availability**: Selecting `Lost Helmet` on a Full-face unit charges PHP 1,000 and sets the unit status to `lost`.
 - [x] **Refund equals deposit minus fees (`1,500 − 150 = PHP 1,350`); fees above deposit show a balance to pay**.
 - [x] **Owner (Admin) is view-only; Staff run the shop**: The owner sees every record but cannot change anything; only the owner adds staff accounts; staff handle bookings, helmets, prices and settings. Enforced in the React UI and in the PHP API from the **server-side session** (`403 Forbidden` for the owner, `401` if not signed in). Faking an `X-User-Role` header does nothing.
@@ -151,7 +151,7 @@ In the app: sign in as **Staff**, then **Reset Demo Data (HH-1042)**. Or in the 
 - [x] **Late fees are capped**: a helmet's late fee never goes above its lost-helmet fee (Full-face ₱1,000, Half-face ₱500, Open-face ₱250 by default), so a forgotten rental can not reach tens of thousands of pesos.
 - [x] **Every helmet is back before closing**: the pick-up time plus each helmet's hours must end by the shop's closing time (checked on the helmet card, at checkout, on the server, and when extending).
 - [x] **Stale bookings expire by themselves**: a Confirmed booking not picked up within the no-show time (default 30 min) becomes **No-show**; a Pending one becomes **Cancelled**. Their helmets are released and the customer is notified.
-- [x] **Demo Mode** (Shop Settings): on = shows Load Worked Example, Demo HH-1042 and Reset Demo Data for the defense; turn it off for real customers. Reset Demo Data is refused while it is off.
+- [x] **Owner deactivates / reactivates accounts**: Customers and Staff Accounts pages. Saved in `users.is_active` (+ readable `users.account_status` = active / deactivated, `status_changed_at`, `status_changed_by`, `status_reason`) and logged in `account_status_history`. A deactivated account cannot sign in and an open session is signed out.
 
 ---
 

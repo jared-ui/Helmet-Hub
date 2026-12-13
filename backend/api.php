@@ -134,15 +134,17 @@ try {
     $viewer = currentUser($pdo);
     if ($viewer && $viewer['role'] === 'admin') {
         $ownerCanView = ['catalog', 'me', 'bookings', 'booking', 'units', 'extras_manage', 'customers', 'public_reviews', 'feedback_manage',
-                         'staff_manage', 'settings_manage', 'dashboard_stats', 'notifications'];
+                         'staff_manage', 'settings_manage', 'dashboard_stats', 'notifications', 'account_status_history'];
         // sign in/out, mark own notifications read, and update the owner's own profile / password
         $ownerCanPost = ['login', 'logout', 'notifications', 'update_profile', 'change_password'];
         // The Owner can also add new staff accounts
-        $ownerAddsStaff = $action === 'staff_manage' && ($body['sub_action'] ?? 'create') === 'create';
+        $ownerAddsStaff = $action === 'staff_manage' && in_array($body['sub_action'] ?? 'create', ['create', 'toggle_active'], true);
+        // ...deactivates / reactivates customer and staff accounts
+        $ownerAccounts = $action === 'account_status';
         // ...and replies to customer feedback
         $ownerReplies = $action === 'feedback_manage' && ($body['sub_action'] ?? '') === 'reply';
         $allowed = $method === 'GET' ? in_array($action, array_merge($ownerCanView, $ownerCanPost), true)
-                                     : (in_array($action, $ownerCanPost, true) || $ownerAddsStaff || $ownerReplies);
+                                     : (in_array($action, $ownerCanPost, true) || $ownerAddsStaff || $ownerReplies || $ownerAccounts);
         if (!$allowed) {
             jsonResponse(['error' => 'The owner account is view-only. Staff handle bookings, helmets, prices and settings.'], 403);
         }
@@ -213,7 +215,7 @@ try {
                 jsonResponse(['error' => 'Please enter both email and password.'], 400);
             }
 
-            $stmt = $pdo->prepare("SELECT * FROM users WHERE LOWER(email) = ? AND is_active = 1");
+            $stmt = $pdo->prepare("SELECT * FROM users WHERE LOWER(email) = ?");
             $stmt->execute([$email]);
             $user = $stmt->fetch();
 
@@ -238,17 +240,25 @@ try {
                 jsonResponse(['error' => 'Email or password is incorrect.'], 401);
             }
 
+            // Right password, but the Owner deactivated this account -> no sign-in
+            // (only said after the correct password, so strangers cannot probe which emails exist)
+            if ((int)$user['is_active'] !== 1) {
+                jsonResponse(['error' => DEACTIVATED_ERROR, 'deactivated' => true], 403);
+            }
+
             $pdo->prepare("UPDATE users SET failed_logins = 0, locked_until = NULL WHERE id = ?")->execute([$user['id']]);
             session_regenerate_id(true);           // prevent session fixation
             $_SESSION['user_id'] = (int)$user['id'];
 
-            unset($user['password_hash'], $user['reset_code_hash'], $user['reset_expires'], $user['failed_logins'], $user['locked_until']);
+            unset($user['password_hash'], $user['reset_code_hash'], $user['reset_expires'], $user['failed_logins'], $user['locked_until'],
+                  $user['status_changed_at'], $user['status_changed_by'], $user['status_reason']);
             jsonResponse(['user' => $user]);
             break;
         }
 
         case 'me': {
-            jsonResponse(['user' => currentUser($pdo)]);
+            $u = currentUser($pdo);
+            jsonResponse(['user' => $u, 'deactivated' => !$u && !empty($GLOBALS['hh_session_deactivated'])]);
             break;
         }
 
@@ -271,13 +281,18 @@ try {
             if ($method !== 'POST') jsonResponse(['error' => 'Use POST.'], 405);
             $name = trim($body['full_name'] ?? '');
             $email = strtolower(trim($body['email'] ?? ''));
-            $phone = preg_replace('/[^\d+]/', '', $body['phone'] ?? '');
-            if (mb_strlen($name) < 2 || mb_strlen($name) > 150) jsonResponse(['error' => 'Enter your full name.'], 400);
+            $phone = phPhoneOrNull($body['phone'] ?? '');
+            if (mb_strlen($name) < 2 || !isValidPersonName($name, 150)) jsonResponse(['error' => 'Enter your full name (letters only).'], 400);
             if (!filter_var($email, FILTER_VALIDATE_EMAIL)) jsonResponse(['error' => 'Enter a valid email address.'], 400);
-            if (!preg_match('/^(\+63|0)9\d{9}$/', $phone)) jsonResponse(['error' => 'Enter a valid PH mobile number (e.g. 09171234567).'], 400);
+            if ($phone === null) jsonResponse(['error' => PHONE_ERROR], 400);
             $dup = $pdo->prepare("SELECT id FROM users WHERE (LOWER(email) = ? OR phone = ?) AND id != ?");
             $dup->execute([$email, $phone, $me['id']]);
             if ($dup->fetch()) jsonResponse(['error' => 'Another account already uses that email or phone number.'], 409);
+            if ($name !== (string)$me['full_name']) {
+                // name changed -> keep first_name / last_name in step with it
+                [$first, $last] = splitFullName($name);
+                $pdo->prepare("UPDATE users SET first_name = ?, last_name = ? WHERE id = ?")->execute([$first, $last, $me['id']]);
+            }
             $pdo->prepare("UPDATE users SET full_name = ?, email = ?, phone = ? WHERE id = ?")
                 ->execute([$name, $email, $phone, $me['id']]);
             $stmt = $pdo->prepare("SELECT id, full_name, last_name, first_name, middle_initial, suffix, gender, email, phone, role, privacy_consent_at, is_active, created_at FROM users WHERE id = ?");
@@ -296,7 +311,7 @@ try {
             if (!password_verify($current, (string)$stmt->fetchColumn())) {
                 jsonResponse(['error' => 'Your current password is incorrect.'], 400);
             }
-            if (strlen($new) < 8) jsonResponse(['error' => 'New password must be at least 8 characters.'], 400);
+            if ($weak = passwordProblem($new)) jsonResponse(['error' => $weak], 400);
             if ($new === $current) jsonResponse(['error' => 'Choose a new password that is different from the current one.'], 400);
             $pdo->prepare("UPDATE users SET password_hash = ?, reset_code_hash = NULL, reset_expires = NULL WHERE id = ?")
                 ->execute([password_hash($new, PASSWORD_DEFAULT), $me['id']]);
@@ -332,7 +347,7 @@ try {
             $email = strtolower(trim($body['email'] ?? ''));
             $code = preg_replace('/\D/', '', $body['code'] ?? '');
             $new = $body['new_password'] ?? '';
-            if (strlen($new) < 8) jsonResponse(['error' => 'New password must be at least 8 characters.'], 400);
+            if ($weak = passwordProblem($new)) jsonResponse(['error' => $weak], 400);
             $stmt = $pdo->prepare("SELECT id, reset_code_hash, reset_expires, failed_logins FROM users WHERE LOWER(email) = ? AND is_active = 1");
             $stmt->execute([$email]);
             $u = $stmt->fetch();
@@ -361,7 +376,9 @@ try {
             requireRole($pdo, ['staff', 'admin']);
             $q = '%' . strtolower(trim($_GET['search'] ?? '')) . '%';
             $stmt = $pdo->prepare("
-                SELECT u.id, u.full_name, u.email, u.phone, u.is_active, u.created_at, u.locked_until,
+                SELECT u.id, u.full_name, u.email, u.phone, u.is_active, u.account_status, u.status_changed_at, u.status_reason,
+                       (SELECT a.full_name FROM users a WHERE a.id = u.status_changed_by) AS status_changed_by_name,
+                       u.created_at, u.locked_until,
                        (SELECT COUNT(*) FROM bookings b WHERE b.customer_id = u.id) AS bookings_count,
                        (SELECT COALESCE(SUM(b.rental_total + b.extras_total + b.fees_total), 0) FROM bookings b
                          WHERE b.customer_id = u.id AND b.status NOT IN ('cancelled', 'no_show', 'pending')) AS total_spent,
@@ -376,6 +393,40 @@ try {
             break;
         }
 
+        // Owner deactivates / reactivates a customer or staff account.
+        // Saved in users.is_active (+ readable users.account_status) and logged in account_status_history.
+        case 'account_status': {
+            $me = requireRole($pdo, ['admin']);
+            if ($method !== 'POST') jsonResponse(['error' => 'Use POST.'], 405);
+            $uid = (int)($body['user_id'] ?? 0);
+            $active = !empty($body['active']);
+            if ($err = setAccountStatus($pdo, $me, $uid, $active, (string)($body['reason'] ?? ''))) {
+                jsonResponse(['error' => $err], 400);
+            }
+            $hist = $pdo->prepare("
+                SELECT h.action, h.reason, h.changed_at, a.full_name AS changed_by_name
+                FROM account_status_history h LEFT JOIN users a ON a.id = h.changed_by
+                WHERE h.user_id = ? ORDER BY h.id DESC LIMIT 1
+            ");
+            $hist->execute([$uid]);
+            jsonResponse(['message' => $active ? 'Account reactivated.' : 'Account deactivated.', 'last' => $hist->fetch()]);
+            break;
+        }
+
+        // Deactivate / reactivate history of one account (Owner and staff can read it)
+        case 'account_status_history': {
+            requireRole($pdo, ['staff', 'admin']);
+            $uid = (int)($_GET['user_id'] ?? 0);
+            $hist = $pdo->prepare("
+                SELECT h.id, h.action, h.reason, h.changed_at, a.full_name AS changed_by_name
+                FROM account_status_history h LEFT JOIN users a ON a.id = h.changed_by
+                WHERE h.user_id = ? ORDER BY h.id DESC
+            ");
+            $hist->execute([$uid]);
+            jsonResponse(['history' => $hist->fetchAll()]);
+            break;
+        }
+
         // -----------------------------------------------------------------
         // FEEDBACK
         //   public_reviews  : anyone (no account needed) reads feedback + shop replies
@@ -386,7 +437,7 @@ try {
         case 'public_reviews': {
             $limit = max(1, min(100, (int)($_GET['limit'] ?? 6)));
             $rows = $pdo->query("
-                SELECT f.id, f.rating, f.comment, f.created_at, f.booking_id, f.reply, f.replied_at, u.full_name
+                SELECT f.id, f.customer_id, f.rating, f.comment, f.created_at, f.updated_at, f.booking_id, f.reply, f.replied_at, u.full_name
                 FROM feedback f JOIN users u ON u.id = f.customer_id
                 WHERE f.is_hidden = 0
                 ORDER BY f.id DESC
@@ -397,7 +448,9 @@ try {
             foreach ($pdo->query("SELECT rating, COUNT(*) AS n FROM feedback WHERE is_hidden = 0 GROUP BY rating")->fetchAll() as $s) {
                 $stars[(int)$s['rating']] = (int)$s['n'];
             }
-            $reviews = array_map(function ($r) {
+            $viewer = currentUser($pdo);
+            $viewerId = $viewer && $viewer['role'] === 'customer' ? (int)$viewer['id'] : 0;
+            $reviews = array_map(function ($r) use ($viewerId) {
                 return [
                     'id' => (int)$r['id'],
                     'rating' => (int)$r['rating'],
@@ -407,6 +460,8 @@ try {
                     'verified_rental' => $r['booking_id'] !== null,   // rated after a finished rental
                     'reply' => $r['reply'],
                     'replied_at' => $r['replied_at'],
+                    'edited' => !empty($r['updated_at']),
+                    'mine' => $viewerId > 0 && (int)$r['customer_id'] === $viewerId,  // show Edit / Delete to the author
                 ];
             }, $rows);
             jsonResponse([
@@ -421,7 +476,7 @@ try {
         case 'my_feedback': {
             $me = requireRole($pdo, ['customer']);
             $stmt = $pdo->prepare("
-                SELECT f.id, f.rating, f.comment, f.created_at, f.reply, f.replied_at, f.is_hidden, b.booking_no
+                SELECT f.id, f.rating, f.comment, f.created_at, f.updated_at, f.reply, f.replied_at, f.is_hidden, b.booking_no
                 FROM feedback f LEFT JOIN bookings b ON b.id = f.booking_id
                 WHERE f.customer_id = ?
                 ORDER BY f.id DESC
@@ -429,6 +484,35 @@ try {
             $stmt->execute([$me['id']]);
             jsonResponse(['feedback' => $stmt->fetchAll()]);
             break;
+        }
+
+        // A customer edits or deletes THEIR OWN feedback
+        case 'my_feedback_edit': {
+            $me = requireRole($pdo, ['customer']);
+            if ($method !== 'POST') jsonResponse(['error' => 'Use POST.'], 405);
+            $fid = (int)($body['feedback_id'] ?? 0);
+            $stmt = $pdo->prepare("SELECT id, booking_id FROM feedback WHERE id = ? AND customer_id = ?");
+            $stmt->execute([$fid, $me['id']]);
+            $fb = $stmt->fetch();
+            if (!$fb) jsonResponse(['error' => 'Feedback not found.'], 404);   // not yours, or already deleted
+
+            $sub = $body['sub_action'] ?? '';
+            if ($sub === 'delete') {
+                $pdo->prepare("DELETE FROM feedback WHERE id = ? AND customer_id = ?")->execute([$fid, $me['id']]);
+                jsonResponse(['message' => 'Feedback deleted.']);
+            }
+            if ($sub !== 'update') jsonResponse(['error' => 'Unknown action.'], 400);
+
+            $rating = (int)($body['rating'] ?? 0);
+            if ($rating < 1 || $rating > 5) jsonResponse(['error' => 'Choose a rating from 1 to 5 stars.'], 400);
+            $comment = mb_substr(trim((string)($body['comment'] ?? '')), 0, 500);
+            if ($fb['booking_id'] === null && mb_strlen($comment) < 5) {
+                jsonResponse(['error' => 'Please write a few words about your experience.'], 400);
+            }
+            // Staff's reply stays; the review is marked "Edited" so staff can see it changed
+            $pdo->prepare("UPDATE feedback SET rating = ?, comment = ?, updated_at = ? WHERE id = ? AND customer_id = ?")
+                ->execute([$rating, $comment === '' ? null : $comment, date('Y-m-d H:i:s'), $fid, $me['id']]);
+            jsonResponse(['message' => 'Feedback updated.']);
         }
 
         case 'feedback_manage': {
@@ -483,12 +567,24 @@ try {
             $fullName = trim($body['full_name'] ?? ($body['name'] ?? ''));
 
             $email = strtolower(trim($body['email'] ?? ''));
-            $phone = trim($body['phone'] ?? '');
+            $phone = phPhoneOrNull($body['phone'] ?? '');
             $password = $body['password'] ?? '';
 
             if ($lastName !== '' || $firstName !== '') {
                 if (strlen($lastName) < 1 || strlen($firstName) < 1) {
                     jsonResponse(['error' => 'Please enter both your first name and last name.'], 400);
+                }
+                if (!isValidPersonName($lastName) || !isValidPersonName($firstName)) {
+                    jsonResponse(['error' => 'Names can only contain letters, spaces, hyphens, periods and apostrophes.'], 400);
+                }
+                // M.I. is optional: 1-2 letters, saved as "A."
+                $middleInitial = rtrim($middleInitial, '.');
+                if ($middleInitial !== '' && !preg_match('/^\p{L}{1,2}$/u', $middleInitial)) {
+                    jsonResponse(['error' => 'M.I. must be 1 or 2 letters (or leave it blank).'], 400);
+                }
+                $middleInitial = mb_strtoupper($middleInitial);
+                if ($suffix !== '' && !isValidPersonName($suffix, 15)) {
+                    jsonResponse(['error' => 'Suffix can only contain letters and periods (e.g. Jr., III).'], 400);
                 }
                 if ($gender === '') {
                     jsonResponse(['error' => 'Please select a gender.'], 400);
@@ -505,13 +601,11 @@ try {
             if (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
                 jsonResponse(['error' => 'Enter a valid email address.'], 400);
             }
-            if (strlen($password) < 8) {
-                jsonResponse(['error' => 'Password must be at least 8 characters.'], 400);
+            if ($phone === null) {
+                jsonResponse(['error' => PHONE_ERROR], 400);
             }
-
-            // Generate a unique phone placeholder if customer signed up with just Name, Email, Password (like the Figma Make auth form)
-            if (!$phone) {
-                $phone = '09' . rand(100000000, 999999999);
+            if ($weak = passwordProblem($password)) {
+                jsonResponse(['error' => $weak], 400);
             }
 
             $check = $pdo->prepare("SELECT id FROM users WHERE LOWER(email) = ? OR phone = ?");
@@ -1183,7 +1277,6 @@ try {
             $me = requireRole($pdo, ['staff']);
             $bookingId = (int)($body['booking_id'] ?? 0);
             $staffId = (int)$me['id'];
-            $returnedAtRaw = $body['returned_at'] ?? '';
             $helmetResults = $body['helmet_results'] ?? []; // array of {booking_helmet_id, condition: 'ok'|'scratch'|'broken_visor'|'lost', notes}
             $extraReturns = $body['extra_returns'] ?? [];   // array of {booking_extra_id, lost_or_damaged_qty}
 
@@ -1194,7 +1287,7 @@ try {
             }
 
             $pdo->beginTransaction();
-            $returnedTs = $returnedAtRaw ? strtotime($returnedAtRaw) : time();
+            $returnedTs = time();   // always the real time: a return cannot be back-dated to dodge late fees
             $returnedAt = date('Y-m-d H:i:s', $returnedTs);
 
             // Clear any existing return charges if re-running
@@ -1588,36 +1681,40 @@ try {
                 $sub = $body['sub_action'] ?? 'create';
                 if ($sub === 'toggle_active') {
                     $uid = (int)($body['user_id'] ?? 0);
-                    $active = (int)(bool)($body['is_active'] ?? 0);
-                    if ($uid === (int)$me['id']) {
-                        jsonResponse(['error' => 'You cannot deactivate your own account.'], 400);
+                    $active = (bool)($body['is_active'] ?? 0);
+                    if ($err = setAccountStatus($pdo, $me, $uid, $active, (string)($body['reason'] ?? ''))) {
+                        jsonResponse(['error' => $err], 400);
                     }
-                    $pdo->prepare("UPDATE users SET is_active = ? WHERE id = ? AND role = 'staff'")->execute([$active, $uid]);
                 } else {
                     $name = trim($body['full_name'] ?? '');
                     $email = strtolower(trim($body['email'] ?? ''));
-                    $phone = trim($body['phone'] ?? '');
+                    $phone = phPhoneOrNull($body['phone'] ?? '');
                     $pass = $body['password'] ?? '';
                     $uRole = 'staff';   // staff accounts have exactly one role: staff
 
-                    if (strlen($name) < 2) jsonResponse(['error' => 'Enter the staff member\'s full name.'], 400);
+                    if (strlen($name) < 2 || !isValidPersonName($name, 150)) jsonResponse(['error' => 'Enter the staff member\'s full name (letters only).'], 400);
                     if (!filter_var($email, FILTER_VALIDATE_EMAIL)) jsonResponse(['error' => 'Enter a valid email address.'], 400);
-                    if ($phone === '') jsonResponse(['error' => 'Enter a phone number.'], 400);
-                    if (strlen($pass) < 8) jsonResponse(['error' => 'Password must be at least 8 characters.'], 400);
+                    if ($phone === null) jsonResponse(['error' => PHONE_ERROR], 400);
+                    if ($weak = passwordProblem($pass)) jsonResponse(['error' => $weak], 400);
                     $dup = $pdo->prepare("SELECT id FROM users WHERE LOWER(email) = ? OR phone = ?");
                     $dup->execute([$email, $phone]);
                     if ($dup->fetch()) jsonResponse(['error' => 'An account with that email or phone already exists.'], 409);
 
                     $hash = password_hash($pass, PASSWORD_DEFAULT);
                     $now = date('Y-m-d H:i:s');
+                    [$first, $last] = splitFullName($name);
                     $pdo->prepare("
-                        INSERT INTO users (full_name, email, phone, password_hash, role, privacy_consent_at, is_active, created_at)
-                        VALUES (?, ?, ?, ?, ?, ?, 1, ?)
-                    ")->execute([$name, $email, $phone, $hash, $uRole, $now, $now]);
+                        INSERT INTO users (full_name, first_name, last_name, email, phone, password_hash, role, privacy_consent_at, is_active, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                    ")->execute([$name, $first, $last, $email, $phone, $hash, $uRole, $now, $now]);
                 }
             }
 
-            $staff = $pdo->query("SELECT id, full_name, email, phone, role, is_active, created_at FROM users WHERE role = 'staff' ORDER BY id ASC")->fetchAll();
+            $staff = $pdo->query("
+                SELECT u.id, u.full_name, u.email, u.phone, u.role, u.is_active, u.account_status, u.status_changed_at, u.status_reason,
+                       (SELECT a.full_name FROM users a WHERE a.id = u.status_changed_by) AS status_changed_by_name, u.created_at
+                FROM users u WHERE u.role = 'staff' ORDER BY u.id ASC
+            ")->fetchAll();
             jsonResponse(['staff' => $staff]);
             break;
         }
@@ -1626,10 +1723,7 @@ try {
             $me = requireRole($pdo, ['staff', 'admin']);
             if ($method === 'POST') {
                 $allowedKeys = ['late_fee_per_hour', 'grace_minutes', 'min_hours', 'no_show_minutes', 'open_time', 'close_time', 'gcash_number',
-                                'shop_address', 'shop_phone', 'shop_facebook', 'demo_mode'];
-                if (array_key_exists('demo_mode', $body['settings'] ?? []) && !in_array((string)$body['settings']['demo_mode'], ['0', '1'], true)) {
-                    jsonResponse(['error' => 'Demo mode must be on or off.'], 400);
-                }
+                                'shop_address', 'shop_phone', 'shop_facebook'];
                 foreach (['shop_address', 'shop_phone', 'gcash_number'] as $k) {
                     if (array_key_exists($k, $body['settings'] ?? []) && trim((string)$body['settings'][$k]) === '') {
                         jsonResponse(['error' => 'Shop address, phone and GCash number cannot be empty.'], 400);
@@ -1719,39 +1813,12 @@ try {
             break;
         }
 
-        case 'reset_demo_worked_example': {
-            // Re-creates or resets HH-1042 to Confirmed status so the user can test Pick-up & Return repeatedly during their defense
-            // Wipes the whole database -> Staff only (UI asks to confirm), POST only
-            requireRole($pdo, ['staff']);
-            if ($method !== 'POST') jsonResponse(['error' => 'Use POST.'], 405);
-            if ((getSettings($pdo)['demo_mode'] ?? '1') !== '1') {
-                jsonResponse(['error' => 'Demo mode is off. Turn it on in Shop Settings to reset the demo data.'], 403);
-            }
-            if ($pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql') {
-                $schemaFile = dirname(__DIR__) . '/database/helmet_rental_schema.sql';
-                if (file_exists($schemaFile)) {
-                    $pdo->exec(file_get_contents($schemaFile));
-                    $pdo = getDB();
-                    seedDemoFeedback($pdo);
-                }
-            } else {
-                $sqlitePath = __DIR__ . '/storage/helmet_rental.sqlite';
-                if (file_exists($sqlitePath)) {
-                    $pdo = null;
-                    @unlink($sqlitePath);
-                    $pdo = getDB();
-                }
-            }
-            jsonResponse(['message' => 'Demo data reset to fresh state with HH-1042 ready for pick-up!']);
-            break;
-        }
-
         default:
             jsonResponse([
                 'name' => 'HelmetHub PHP REST API',
                 'status' => 'running',
                 'database' => $pdo->getAttribute(PDO::ATTR_DRIVER_NAME),
-                'schema' => 'helmet_rental',
+                'schema' => 'rental_helmet',
                 'endpoints' => ['catalog', 'login', 'logout', 'me', 'register', 'bookings', 'booking', 'create_booking', 'pickup_booking', 'return_booking', 'units', 'dashboard_stats']
             ]);
     }

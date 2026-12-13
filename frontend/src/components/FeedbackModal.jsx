@@ -1,15 +1,27 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { apiRequest } from '../api';
 
-// "Write feedback" pop-up for signed-in customers (visitors without an account can only read feedback)
-export default function FeedbackModal({ open, onClose, onSubmitted, onNotify }) {
+// "Write feedback" pop-up for signed-in customers (visitors without an account can only read feedback).
+// Pass `editing` (one of the customer's own feedback: { id, rating, comment, booking_no }) to edit it instead.
+export default function FeedbackModal({ open, onClose, onSubmitted, onNotify, editing = null }) {
   const [rating, setRating] = useState(0);
   const [hover, setHover] = useState(0);
   const [comment, setComment] = useState('');
   const [sending, setSending] = useState(false);
   const [error, setError] = useState('');
 
+  // Fill the form with the feedback being edited (or clear it for new feedback)
+  useEffect(() => {
+    if (!open) return;
+    setRating(editing ? Number(editing.rating) : 0);
+    setComment(editing?.comment || '');
+    setHover(0);
+    setError('');
+  }, [open, editing]);
+
   if (!open) return null;
+  const isEdit = !!editing;
+  const commentOptional = isEdit && (!!editing.booking_no || !!editing.verified_rental); // a rental rating may have no comment
 
   const labels = ['', 'Poor', 'Fair', 'Good', 'Very good', 'Excellent'];
   const shown = hover || rating;
@@ -23,13 +35,20 @@ export default function FeedbackModal({ open, onClose, onSubmitted, onNotify }) 
     e.preventDefault();
     setError('');
     if (!rating) return setError('Tap a star to rate us.');
-    if (comment.trim().length < 5) return setError('Please write a few words about your experience.');
+    if (!commentOptional && comment.trim().length < 5) return setError('Please write a few words about your experience.');
     setSending(true);
     try {
-      await apiRequest('submit_feedback', { method: 'POST', body: { rating, comment: comment.trim() } });
+      if (isEdit) {
+        await apiRequest('my_feedback_edit', {
+          method: 'POST',
+          body: { sub_action: 'update', feedback_id: editing.id, rating, comment: comment.trim() },
+        });
+      } else {
+        await apiRequest('submit_feedback', { method: 'POST', body: { rating, comment: comment.trim() } });
+      }
       setRating(0);
       setComment('');
-      onNotify?.('Thank you for your feedback!', 'success');
+      onNotify?.(isEdit ? 'Your feedback was updated.' : 'Thank you for your feedback!', 'success');
       onSubmitted?.();
       onClose();
     } catch (err) {
@@ -47,12 +66,14 @@ export default function FeedbackModal({ open, onClose, onSubmitted, onNotify }) 
         className="w-full max-w-md rounded-3xl bg-white p-6 text-[#171815] shadow-2xl sm:p-8"
         role="dialog"
         aria-modal="true"
-        aria-label="Write feedback"
+        aria-label={isEdit ? 'Edit feedback' : 'Write feedback'}
       >
         <div className="flex items-start justify-between gap-4">
           <div>
-            <p className="text-[11px] font-extrabold uppercase tracking-[0.16em] text-[#ff6b16]">Your feedback</p>
-            <h2 className="text-2xl font-extrabold tracking-tight">How was HelmetHub?</h2>
+            <p className="text-[11px] font-extrabold uppercase tracking-[0.16em] text-[#ff6b16]">
+              {isEdit ? `Edit your feedback${editing.booking_no ? ` · Rental ${editing.booking_no}` : ''}` : 'Your feedback'}
+            </p>
+            <h2 className="text-2xl font-extrabold tracking-tight">{isEdit ? 'Change your review' : 'How was HelmetHub?'}</h2>
           </div>
           <button
             type="button"
@@ -93,7 +114,9 @@ export default function FeedbackModal({ open, onClose, onSubmitted, onNotify }) 
         </label>
 
         <p className="text-xs text-black/45">
-          Your feedback is public on our website as your first name and last initial. Staff may reply to it.
+          {isEdit
+            ? 'Your review will show as "Edited". You can edit or delete it anytime from My Account.'
+            : 'Your feedback is public on our website as your first name and last initial. Staff may reply to it.'}
         </p>
 
         {error && (
@@ -107,7 +130,7 @@ export default function FeedbackModal({ open, onClose, onSubmitted, onNotify }) 
           disabled={sending}
           className="mt-5 w-full rounded-xl bg-[#ff6b16] py-3.5 text-sm font-extrabold uppercase tracking-[0.08em] text-white hover:bg-[#e95608] disabled:opacity-60"
         >
-          {sending ? 'Sending…' : 'Post feedback'}
+          {sending ? 'Saving…' : isEdit ? 'Save changes' : 'Post feedback'}
         </button>
       </form>
     </div>

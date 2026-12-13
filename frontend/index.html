@@ -10,6 +10,15 @@
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Montserrat:wght@600;700;800&display=swap" rel="stylesheet">
   </head>
+  <script>
+    // Apply the saved light/dark theme before the app loads (no white flash)
+    try {
+      if (localStorage.getItem('helmethub_theme') === 'dark') {
+        document.documentElement.classList.add('dark');
+        document.querySelector('meta[name="theme-color"]').setAttribute('content', '#121416');
+      }
+    } catch (e) {}
+  </script>
   <body class="bg-[#F5F6F8] text-[#1F2328] font-body antialiased">
     <div id="root"></div>
     <script type="module" src="/src/main.jsx"></script>

@@ -1,14 +1,14 @@
 -- =====================================================================
 -- HelmetHub · Demo queries for the terminal or MySQL Workbench
 --
--- Terminal:   mysql -u root helmet_rental
+-- Terminal:   mysql -u root rental_helmet
 --             then copy/paste any query below, or run the whole file:
---             mysql -u root -t helmet_rental < database\helmet_queries.sql
+--             mysql -u root -t rental_helmet < database\helmet_queries.sql
 -- Workbench:  open this file (File > Open SQL Script), put the cursor on
 --             a query and press Ctrl+Enter to run just that one.
 -- =====================================================================
 
-USE helmet_rental;
+USE rental_helmet;
 
 -- 1. What tables and views does my system have?
 SHOW FULL TABLES;

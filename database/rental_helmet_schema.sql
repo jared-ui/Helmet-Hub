@@ -1,12 +1,12 @@
 -- =====================================================================
 -- Motorcycle Helmet Rental System (single shop) - HelmetHub
 -- MySQL 8 / MariaDB 10.4+ (XAMPP)  ·  15 tables + complete seed data
--- Import: phpMyAdmin > Import > helmet_rental_schema.sql
+-- Import: phpMyAdmin > Import > rental_helmet_schema.sql
 -- =====================================================================
 
-DROP DATABASE IF EXISTS helmet_rental;
-CREATE DATABASE helmet_rental CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
-USE helmet_rental;
+DROP DATABASE IF EXISTS rental_helmet;
+CREATE DATABASE rental_helmet CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+USE rental_helmet;
 
 -- 1. USERS ------------------------------------------------------------
 CREATE TABLE users (
@@ -22,12 +22,28 @@ CREATE TABLE users (
   password_hash       VARCHAR(255) NOT NULL,
   role                ENUM('admin','staff','customer') NOT NULL DEFAULT 'customer',
   privacy_consent_at  DATETIME NULL,
-  is_active           TINYINT(1) NOT NULL DEFAULT 1,
+  is_active           TINYINT(1) NOT NULL DEFAULT 1,           -- 1 = can sign in, 0 = deactivated by the Owner
+  account_status      VARCHAR(12) AS (IF(is_active = 1, 'active', 'deactivated')) VIRTUAL,  -- readable status, always matches is_active
+  status_changed_at   DATETIME NULL,                        -- last deactivation / reactivation
+  status_changed_by   INT NULL,                             -- Owner who made that change
+  status_reason       VARCHAR(255) NULL,                    -- why
   failed_logins       INT NOT NULL DEFAULT 0,               -- wrong passwords in a row
   locked_until        DATETIME NULL,                        -- sign-in locked after 5 wrong passwords
   reset_code_hash     VARCHAR(255) NULL,                    -- one-time reset code from staff (hashed)
   reset_expires       DATETIME NULL,
   created_at          TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+-- 1b. ACCOUNT STATUS HISTORY: every deactivation and reactivation ------
+CREATE TABLE account_status_history (
+  id          INT AUTO_INCREMENT PRIMARY KEY,
+  user_id     INT NOT NULL,
+  action      ENUM('deactivated','reactivated') NOT NULL,
+  reason      VARCHAR(255) NULL,
+  changed_by  INT NULL,
+  changed_at  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+  FOREIGN KEY (changed_by) REFERENCES users(id)
 );
 
 -- 2. HELMET TYPES (rates and fees live here) ----------------------------
@@ -223,6 +239,7 @@ CREATE TABLE feedback (
   replied_at   DATETIME NULL,
   is_hidden    TINYINT(1) NOT NULL DEFAULT 0,      -- staff can hide spam / offensive posts from the website
   created_at   TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at   DATETIME NULL,                      -- set when the customer edits their feedback
   FOREIGN KEY (booking_id)  REFERENCES bookings(id) ON DELETE CASCADE,
   FOREIGN KEY (customer_id) REFERENCES users(id),
   FOREIGN KEY (replied_by)  REFERENCES users(id)
@@ -266,7 +283,7 @@ INSERT INTO settings (setting_key, setting_value) VALUES
   ('shop_phone',        '0917 000 0000'),
   ('shop_facebook',     'facebook.com/HelmetHubPH');
 
--- 16 hand-made helmet units (the demo bookings use these), topped up to 100 per size below
+-- 16 hand-made helmet units (the demo bookings use these), topped up to 10 per size below
 INSERT INTO helmet_units (id, code, helmet_type_id, brand, size, color, status) VALUES
   (1,  'FF-S-01',  1, 'LS2',    'S',  'Matte Black',  'available'),
   (2,  'FF-M-01',  1, 'LS2',    'M',  'Black',        'available'),
@@ -285,10 +302,10 @@ INSERT INTO helmet_units (id, code, helmet_type_id, brand, size, color, status) 
   (15, 'OF-L-01',  3, 'EVO',    'L',  'Vintage Brown','available'),
   (16, 'OF-XL-01', 3, 'Spyder', 'XL', 'Black',        'available');
 
--- Stock: top every type + size up to 100 helmets (3 types x 4 sizes x 100 = 1,200 units)
--- e.g. FF-M-01..03 above, then FF-M-04 ... FF-M-100 are generated here
+-- Stock: top every type + size up to 10 helmets (3 types x 4 sizes x 10 = 120 units)
+-- e.g. FF-M-01..03 above, then FF-M-04 ... FF-M-10 are generated here
 INSERT INTO helmet_units (code, helmet_type_id, brand, size, color, status)
-WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100),
+WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 10),
      sz(size) AS (SELECT 'S' UNION ALL SELECT 'M' UNION ALL SELECT 'L' UNION ALL SELECT 'XL'),
      have AS (SELECT t.id AS type_id, sz.size,
                      (SELECT COUNT(*) FROM helmet_units u WHERE u.helmet_type_id = t.id AND u.size = sz.size) AS cnt
@@ -303,48 +320,51 @@ SELECT CONCAT(CASE h.type_id WHEN 1 THEN 'FF' WHEN 2 THEN 'HF' ELSE 'OF' END, '-
 FROM have h
 JOIN n ON n.i > h.cnt;
 
--- 1 Admin, 2 Staff, 5 Customers  (passwords are stored ONLY as bcrypt hashes)
+-- 1 Admin, 1 Staff, 5 Customers  (passwords are stored ONLY as bcrypt hashes)
 -- Admin login:    admin@gmail.com / admin123
--- Staff login:    staff@gmail.com / staff123   (also elena@helmethub.test / staff123)
+-- Staff login:    staff@gmail.com / staff123
 -- Customer login: rosa@gmail.com  / password123 (all 5 customers use password123)
 INSERT INTO users (id, full_name, email, phone, password_hash, role, privacy_consent_at) VALUES
-  (1, 'Jasmir Saddalani',  'admin@gmail.com',       '09171111111', '$2y$10$lWuICbBgxUhFPxduU71ihOwpGg6DJ7/UtCm5TMv/HrvDL/Z6Chl6a', 'admin',    NOW()),
+  (1, 'Jared Tuason',      'admin@gmail.com',       '09171111111', '$2y$10$lWuICbBgxUhFPxduU71ihOwpGg6DJ7/UtCm5TMv/HrvDL/Z6Chl6a', 'admin',    NOW()),
   (2, 'Marco Reyes',       'staff@gmail.com',       '09172222222', '$2y$10$IFsYJ78lpSZG5xqwK.4.Re0Ta.ASbVMYZA9hUf60r0y4KiPeGZdmO', 'staff',    NOW()),
-  (3, 'Elena Santos',      'elena@helmethub.test',  '09173333333', '$2y$10$IFsYJ78lpSZG5xqwK.4.Re0Ta.ASbVMYZA9hUf60r0y4KiPeGZdmO', 'staff',    NOW()),
   (4, 'Rosa Dela Cruz',    'rosa@gmail.com',        '09175555555', '$2y$10$yCB/oZIjvZF36OQRZ54Ps.0YMqK03BC5t7N7CwiGqZhQTAyaxpupC', 'customer', NOW()),
   (5, 'Carlo Mendoza',     'carlo@example.test',    '09176666666', '$2y$10$yCB/oZIjvZF36OQRZ54Ps.0YMqK03BC5t7N7CwiGqZhQTAyaxpupC', 'customer', NOW()),
   (6, 'Angela Bautista',   'angela@example.test',   '09177777777', '$2y$10$yCB/oZIjvZF36OQRZ54Ps.0YMqK03BC5t7N7CwiGqZhQTAyaxpupC', 'customer', NOW()),
   (7, 'Miguel Villanueva', 'miguel@example.test',   '09178888888', '$2y$10$yCB/oZIjvZF36OQRZ54Ps.0YMqK03BC5t7N7CwiGqZhQTAyaxpupC', 'customer', NOW()),
   (8, 'Patricia Gomez',    'patricia@example.test', '09179999999', '$2y$10$yCB/oZIjvZF36OQRZ54Ps.0YMqK03BC5t7N7CwiGqZhQTAyaxpupC', 'customer', NOW());
 
--- Seed Booking 1: HH-1042 (matches Worked Example in PDF: Full-face M + Half-face L, 3 hrs, Balaclava + Gloves = PHP 775)
+-- First / last name from full_name ("Rosa Dela Cruz" -> Rosa / Dela Cruz)
+UPDATE users SET first_name = SUBSTRING_INDEX(full_name, ' ', 1),
+                 last_name  = SUBSTRING(full_name, LOCATE(' ', full_name) + 1);
+
+-- Seed Booking 1: HH-1042 (matches Worked Example in PDF: Full-face M + Half-face L, 3 hrs, Balaclava + Gloves = PHP 290 at current prices)
 INSERT INTO bookings (
   id, booking_no, customer_id, pickup_at, hours, due_at, status,
   rental_total, extras_total, fees_total, payment_method, payment_status,
   deposit_type, deposit_total, deposit_status, handled_by
 ) VALUES (
   1, 'HH-1042', 4, DATE_ADD(NOW(), INTERVAL 1 HOUR), 3, DATE_ADD(NOW(), INTERVAL 4 HOUR), 'confirmed',
-  675.00, 100.00, 0.00, 'gcash', 'paid',
+  270.00, 20.00, 0.00, 'gcash', 'paid',
   'cash', 1500.00, 'pending', 2
 );
 
 INSERT INTO booking_helmets (id, booking_id, helmet_type_id, size, hourly_rate, hours, line_total, deposit_amount) VALUES
-  (1, 1, 1, 'M', 150.00, 3, 450.00, 1000.00),
-  (2, 1, 2, 'L',  75.00, 3, 225.00,  500.00);
+  (1, 1, 1, 'M', 50.00, 3, 150.00, 1000.00),
+  (2, 1, 2, 'L', 40.00, 3, 120.00,  500.00);
 
 INSERT INTO booking_extras (id, booking_id, extra_id, qty, unit_price, line_total, returned_qty) VALUES
-  (1, 1, 1, 1, 50.00, 50.00, 0),
-  (2, 1, 6, 1, 50.00, 50.00, 0);
+  (1, 1, 1, 1, 10.00, 10.00, 0),
+  (2, 1, 6, 1, 10.00, 10.00, 0);
 
 INSERT INTO payments (booking_id, purpose, method, amount, reference_no, status, handled_by) VALUES
-  (1, 'rental', 'gcash', 775.00, 'GC-908172635', 'confirmed', 2);
+  (1, 'rental', 'gcash', 290.00, 'GC-908172635', 'confirmed', 2);
 
 INSERT INTO booking_status_history (booking_id, status, note, changed_by) VALUES
   (1, 'pending', 'Booking created by Rosa Dela Cruz (GCash ref: GC-908172635)', 4),
   (1, 'confirmed', 'GCash payment verified by Marco Reyes', 2);
 
 INSERT INTO notifications (user_id, booking_id, title, message, is_read) VALUES
-  (4, 1, 'Booking Confirmed (HH-1042)', 'Your GCash payment of PHP 775.00 has been verified. Show your QR code at the shop for pick-up.', 0);
+  (4, 1, 'Booking Confirmed (HH-1042)', 'Your GCash payment of PHP 290.00 has been verified. Show your QR code at the shop for pick-up.', 0);
 
 -- Seed Booking 2: HH-1041 (Carlo Mendoza - Active rental currently out)
 INSERT INTO bookings (
@@ -353,21 +373,21 @@ INSERT INTO bookings (
   deposit_type, deposit_total, id_type, id_last4, deposit_status, handled_by
 ) VALUES (
   2, 'HH-1041', 5, DATE_SUB(NOW(), INTERVAL 1 HOUR), 3, DATE_ADD(NOW(), INTERVAL 2 HOUR), DATE_SUB(NOW(), INTERVAL 1 HOUR), 'active',
-  450.00, 50.00, 0.00, 'cash', 'paid',
+  150.00, 10.00, 0.00, 'cash', 'paid',
   'id', 0.00, 'PhilSys National ID', '4829', 'held', 2
 );
 
 INSERT INTO booking_helmets (id, booking_id, helmet_type_id, size, helmet_unit_id, hourly_rate, hours, line_total, deposit_amount) VALUES
-  (3, 2, 1, 'L', 5, 150.00, 3, 450.00, 1000.00);
+  (3, 2, 1, 'L', 5, 50.00, 3, 150.00, 1000.00);
 
 INSERT INTO booking_extras (id, booking_id, extra_id, qty, unit_price, line_total, returned_qty) VALUES
-  (3, 2, 5, 1, 50.00, 50.00, 0);
+  (3, 2, 5, 1, 10.00, 10.00, 0);
 
 INSERT INTO inspections (booking_helmet_id, stage, result, notes, inspected_by, inspected_at) VALUES
   (3, 'pickup', 'ok', 'Clean visor and shell', 2, DATE_SUB(NOW(), INTERVAL 1 HOUR));
 
 INSERT INTO payments (booking_id, purpose, method, amount, status, handled_by) VALUES
-  (2, 'rental', 'cash', 500.00, 'confirmed', 2);
+  (2, 'rental', 'cash', 160.00, 'confirmed', 2);
 
 INSERT INTO booking_status_history (booking_id, status, note, changed_by) VALUES
   (2, 'pending', 'Booking created by Carlo Mendoza', 5),
@@ -381,21 +401,21 @@ INSERT INTO bookings (
   deposit_type, deposit_total, deposit_status, handled_by
 ) VALUES (
   3, 'HH-1040', 6, DATE_SUB(NOW(), INTERVAL 4 HOUR), 3, DATE_SUB(NOW(), INTERVAL 1 HOUR), DATE_SUB(NOW(), INTERVAL 4 HOUR), 'overdue',
-  225.00, 50.00, 0.00, 'gcash', 'paid',
+  120.00, 10.00, 0.00, 'gcash', 'paid',
   'cash', 500.00, 'held', 2
 );
 
 INSERT INTO booking_helmets (id, booking_id, helmet_type_id, size, helmet_unit_id, hourly_rate, hours, line_total, deposit_amount) VALUES
-  (4, 3, 2, 'M', 9, 75.00, 3, 225.00, 500.00);
+  (4, 3, 2, 'M', 9, 40.00, 3, 120.00, 500.00);
 
 INSERT INTO booking_extras (id, booking_id, extra_id, qty, unit_price, line_total, returned_qty) VALUES
-  (4, 3, 4, 1, 50.00, 50.00, 0);
+  (4, 3, 4, 1, 10.00, 10.00, 0);
 
 INSERT INTO inspections (booking_helmet_id, stage, result, notes, inspected_by, inspected_at) VALUES
   (4, 'pickup', 'ok', 'No damage at check-out', 2, DATE_SUB(NOW(), INTERVAL 4 HOUR));
 
 INSERT INTO payments (booking_id, purpose, method, amount, reference_no, status, handled_by) VALUES
-  (3, 'rental', 'gcash', 275.00, 'GC-11223344', 'confirmed', 2),
+  (3, 'rental', 'gcash', 130.00, 'GC-11223344', 'confirmed', 2),
   (3, 'deposit_in', 'cash', 500.00, NULL, 'confirmed', 2);
 
 INSERT INTO booking_status_history (booking_id, status, note, changed_by) VALUES

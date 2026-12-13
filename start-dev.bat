@@ -2,7 +2,7 @@
 title HelmetHub - Motorcycle Helmet Rental System (React + PHP + MySQL)
 echo =====================================================================
 echo Starting HelmetHub Motorcycle Helmet Rental System...
-echo - XAMPP MySQL:         127.0.0.1:3306  (database: helmet_rental)
+echo - XAMPP MySQL:         127.0.0.1:3306  (database: rental_helmet)
 echo - PHP 8 Backend API:   http://127.0.0.1:8000/api.php
 echo - React Frontend App:  http://localhost:5173
 echo =====================================================================

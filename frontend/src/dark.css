@@ -1,0 +1,399 @@
+/* =====================================================================
+   HelmetHub dark mode: same palette and layout as the PASKIL dashboard.
+   Active only when <html class="dark"> (sun/moon toggle in the headers).
+   Light mode is untouched: every rule below starts with html.dark.
+
+   PASKIL palette
+     page / shell     #121416      floating panel  #1c1e21
+     card             #1f2123      tile in a card  #25272a  (hover #2a2c2f)
+     input            #17191b
+     text             #eef0f4  secondary #b0b7c3  muted #8f97a6
+     focus ring       #8b7fe8 (violet)    danger  #ff9a8c (coral)
+   HelmetHub keeps its orange as the brand / action color.
+   ===================================================================== */
+
+@media screen {
+  html.dark {
+    color-scheme: dark;
+  }
+
+  html.dark body {
+    background: #121416;
+    color: #eef0f4;
+  }
+
+  /* ---------- Scrollbars, selection, focus (PASKIL) ---------- */
+  html.dark * {
+    scrollbar-width: thin;
+    scrollbar-color: #343841 transparent;
+  }
+  html.dark *::-webkit-scrollbar { width: 6px; height: 6px; }
+  html.dark *::-webkit-scrollbar-track { background: transparent; }
+  html.dark *::-webkit-scrollbar-thumb { background: #343841; border-radius: 999px; }
+  html.dark *::-webkit-scrollbar-thumb:hover { background: #484d59; }
+  html.dark ::selection { background: #ff6b16; color: #121416; }
+
+  html.dark :is(button, a, input, select, textarea):focus-visible {
+    outline: 2px solid #8b7fe8;
+    outline-offset: 2px;
+  }
+
+  /* ---------- Form fields: recessed like PASKIL inputs ---------- */
+  html.dark :is(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]), select, textarea):not([class*="bg-black"]):not([class*="bg-white/"]):not([class*="bg-transparent"]) {
+    background-color: #17191b;
+    color: #eef0f4;
+  }
+  html.dark :is(input, textarea)::placeholder { color: #767e8c; }
+  html.dark option { background: #1f2123; color: #eef0f4; }
+
+  /* ---------- Flat cards: PASKIL uses no drop shadows ---------- */
+  html.dark :is(.shadow-sm, .shadow, .shadow-md, .shadow-inner, [class*="shadow-[0_"]) {
+    box-shadow: none;
+  }
+
+  /* ---------- Theme toggle ---------- */
+  html.dark body .hh-theme-toggle {
+    color: #eef0f4;
+  }
+  html.dark body .hh-theme-toggle:hover {
+    color: #ff8a49;
+  }
+
+  /* Pinned homepage nav once scrolled: PASKIL shell color */
+  html.dark body .hh-nav-solid {
+    background-color: rgba(18, 20, 22, 0.92);
+    border-color: rgba(255, 255, 255, 0.07);
+  }
+
+  /* ---------- Staff console: PASKIL layout ---------- */
+  html.dark body .hh-staff,
+  html.dark body .hh-topbar,
+  html.dark body .hh-sidebar {
+    background: #121416;
+    box-shadow: none;
+  }
+  html.dark body .hh-topbar {
+    border-bottom: 0;
+  }
+  html.dark body .hh-sidebar,
+  html.dark body .hh-sidebar > div {
+    border-color: transparent;
+  }
+  html.dark body .hh-side-link {
+    border-radius: 999px;
+    color: #b0b7c3;
+    background: transparent;
+    box-shadow: none;
+  }
+  html.dark body .hh-side-link:hover {
+    background: #1f2124;
+    color: #eef0f4;
+  }
+  html.dark body .hh-side-link.is-active {
+    background: #2a2c2f;
+    color: #eef0f4;
+  }
+  html.dark body .hh-side-link.is-active svg {
+    color: #ff6b16;
+  }
+  html.dark body .hh-sidebar .hh-reset-demo {
+    background: #1f2123;
+    border-color: transparent;
+    color: #b0b7c3;
+  }
+  html.dark body .hh-sidebar .hh-reset-demo:hover {
+    background: #25272a;
+    color: #ff9a8c;
+  }
+
+  @media (min-width: 768px) {
+    /* The work area floats as one rounded panel, like PASKIL's admin-main */
+    html.dark body .hh-main {
+      background: #1c1e21;
+      border-radius: 22px;
+      margin: 6px 14px 14px 0;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.35);
+    }
+  }
+
+  /* Cards are borderless and rounder on dark, like PASKIL dash-card */
+  html.dark body .hh-main .rounded-card[class~="bg-white"]:is([class~="border-gray-200"], [class~="border-gray-100"]) {
+    border-color: transparent;
+    border-radius: 18px;
+  }
+
+  /* ---------- HelmetHub's own components (index.css) ---------- */
+  html.dark body .booking-field { border-color: rgba(255, 255, 255, 0.07); }
+  html.dark body .booking-label { color: #8f97a6; }
+  html.dark body .booking-input { background: transparent; color: #eef0f4; }
+  html.dark body .stepper-button { border-color: rgba(255, 255, 255, 0.14); }
+  html.dark body .size-chip { border-color: rgba(255, 255, 255, 0.1); }
+  html.dark body .size-chip small { color: #8f97a6; }
+  html.dark body .size-chip:hover:not(:disabled),
+  html.dark body .size-chip-active {
+    border-color: #ff6b16;
+    background: rgba(255, 107, 22, 0.14);
+    color: #ff8a49;
+  }
+  html.dark body .size-chip:disabled { background: #17191b; color: #5c636e; }
+  html.dark body .mobile-nav-item { color: #8f97a6; }
+
+  /* White labels sitting on photos become dark glass */
+  html.dark body [class~="bg-white/95"],
+  html.dark body [class~="bg-white/90"] {
+    background-color: rgba(18, 20, 22, 0.82);
+    color: #eef0f4;
+  }
+
+  /* ---------- Tailwind color classes -> PASKIL dark tokens ---------- */
+  /* (generated from the classes HelmetHub actually uses) */
+  html.dark [class~="bg-white"] {
+  background-color: #1f2123;
+}
+
+html.dark [class~="bg-[#f4f3ef]"],
+html.dark [class~="bg-[#f7f6f2]"] {
+  background-color: #121416;
+}
+
+html.dark [class~="bg-gray-50"],
+html.dark [class~="bg-gray-100"] {
+  background-color: #25272a;
+}
+
+html.dark [class~="bg-gray-200"],
+html.dark [class~="hover:bg-gray-200"]:hover {
+  background-color: #2e3136;
+}
+
+html.dark [class~="bg-black/4"] {
+  background-color: rgba(255,255,255,0.04);
+}
+
+html.dark [class~="bg-black/8"] {
+  background-color: rgba(255,255,255,0.06);
+}
+
+html.dark [class~="bg-black/10"] {
+  background-color: rgba(255,255,255,0.07);
+}
+
+html.dark [class~="bg-[#1F2328]"],
+html.dark [class~="hover:bg-gray-50"]:hover,
+html.dark [class~="hover:bg-gray-100"]:hover {
+  background-color: #2a2c2f;
+}
+
+html.dark [class~="bg-amber-50"] {
+  background-color: rgba(249, 168, 37, 0.12);
+}
+
+html.dark [class~="bg-amber-100"] {
+  background-color: rgba(249, 168, 37, 0.16);
+}
+
+html.dark [class~="bg-blue-50"] {
+  background-color: rgba(49, 88, 222, 0.16);
+}
+
+html.dark [class~="bg-blue-100"] {
+  background-color: rgba(49, 88, 222, 0.22);
+}
+
+html.dark [class~="bg-emerald-50"] {
+  background-color: rgba(46, 160, 67, 0.14);
+}
+
+html.dark [class~="bg-emerald-100"] {
+  background-color: rgba(46, 160, 67, 0.2);
+}
+
+html.dark [class~="bg-red-50"] {
+  background-color: rgba(255, 107, 87, 0.12);
+}
+
+html.dark [class~="bg-red-100"] {
+  background-color: rgba(255, 107, 87, 0.18);
+}
+
+html.dark [class~="bg-orange-50"],
+html.dark [class~="bg-[#fff4ed]"],
+html.dark [class~="bg-[#fff4eb]"],
+html.dark [class~="bg-[#FFF4EB]"] {
+  background-color: rgba(255, 107, 22, 0.12);
+}
+
+html.dark [class~="bg-orange-100"] {
+  background-color: rgba(255, 107, 22, 0.16);
+}
+
+html.dark [class~="text-black"],
+html.dark [class~="text-gray-900"],
+html.dark [class~="text-gray-800"],
+html.dark [class~="text-black/80"],
+html.dark [class~="text-black/75"],
+html.dark [class~="text-[#1F2328]"],
+html.dark [class~="text-[#171815]"],
+html.dark [class~="text-[#20211f]"] {
+  color: #eef0f4;
+}
+
+html.dark [class~="text-gray-700"],
+html.dark [class~="text-black/70"],
+html.dark [class~="text-black/65"],
+html.dark [class~="text-black/60"] {
+  color: #b0b7c3;
+}
+
+html.dark [class~="text-gray-600"],
+html.dark [class~="text-black/55"],
+html.dark [class~="text-black/50"] {
+  color: #a1a9b6;
+}
+
+html.dark [class~="text-gray-500"],
+html.dark [class~="text-gray-400"],
+html.dark [class~="text-black/45"],
+html.dark [class~="text-black/40"],
+html.dark [class~="text-black/35"] {
+  color: #8f97a6;
+}
+
+html.dark [class~="text-black/20"],
+html.dark [class~="text-black/15"] {
+  color: #5c636e;
+}
+
+html.dark [class~="text-[#2E7D32]"],
+html.dark [class~="text-[#27722e]"],
+html.dark [class~="text-emerald-600"],
+html.dark [class~="text-emerald-700"] {
+  color: #7ddc8a;
+}
+
+html.dark [class~="text-emerald-800"] {
+  color: #8fe39b;
+}
+
+html.dark [class~="text-emerald-900"] {
+  color: #a8ebb1;
+}
+
+html.dark [class~="text-[#D32F2F]"],
+html.dark [class~="text-red-600"] {
+  color: #ff9a8c;
+}
+
+html.dark [class~="text-red-700"] {
+  color: #ffb3a8;
+}
+
+html.dark [class~="text-blue-600"],
+html.dark [class~="text-blue-700"] {
+  color: #8fa8ff;
+}
+
+html.dark [class~="text-blue-800"] {
+  color: #a9bcff;
+}
+
+html.dark [class~="text-blue-900"] {
+  color: #c3d0ff;
+}
+
+html.dark [class~="text-amber-600"] {
+  color: #f5c46b;
+}
+
+html.dark [class~="text-amber-800"] {
+  color: #f7d08a;
+}
+
+html.dark [class~="text-amber-900"] {
+  color: #f9dca6;
+}
+
+html.dark [class~="text-orange-800"] {
+  color: #ffb07a;
+}
+
+html.dark [class~="border-gray-100"],
+html.dark [class~="border-gray-200"],
+html.dark [class~="border-black/5"],
+html.dark [class~="border-black/6"],
+html.dark [class~="border-black/8"],
+html.dark [class~="border-black/10"],
+html.dark [class~="border-black/12"] {
+  border-color: rgba(255, 255, 255, 0.07);
+}
+
+html.dark [class~="border-gray-300"],
+html.dark [class~="border-black/15"],
+html.dark [class~="border-black/20"] {
+  border-color: rgba(255, 255, 255, 0.14);
+}
+
+html.dark [class~="border-[#1F2328]"] {
+  border-color: rgba(255,255,255,0.3);
+}
+
+html.dark [class~="border-amber-200"] {
+  border-color: rgba(249, 168, 37, 0.35);
+}
+
+html.dark [class~="border-amber-300"] {
+  border-color: rgba(249, 168, 37, 0.45);
+}
+
+html.dark [class~="border-blue-200"] {
+  border-color: rgba(49, 88, 222, 0.45);
+}
+
+html.dark [class~="border-blue-300"] {
+  border-color: rgba(49, 88, 222, 0.55);
+}
+
+html.dark [class~="border-emerald-200"] {
+  border-color: rgba(46, 160, 67, 0.4);
+}
+
+html.dark [class~="border-emerald-300"] {
+  border-color: rgba(46, 160, 67, 0.5);
+}
+
+html.dark [class~="border-red-200"] {
+  border-color: rgba(255, 107, 87, 0.4);
+}
+
+html.dark [class~="border-red-300"] {
+  border-color: rgba(255, 107, 87, 0.5);
+}
+
+html.dark [class~="border-orange-100"] {
+  border-color: rgba(255, 107, 22, 0.25);
+}
+
+html.dark [class~="border-orange-200"] {
+  border-color: rgba(255, 107, 22, 0.35);
+}
+
+html.dark [class~="border-orange-300"] {
+  border-color: rgba(255, 107, 22, 0.45);
+}
+
+html.dark [class~="hover:text-black"]:hover {
+  color: #fff;
+}
+
+html.dark [class~="hover:border-gray-300"]:hover {
+  border-color: rgba(255,255,255,0.25);
+}
+
+html.dark [class~="divide-gray-100"] > :not([hidden]) ~ :not([hidden]) {
+  border-color: rgba(255, 255, 255, 0.07);
+}
+
+html.dark [class~="divide-black/8"] > :not([hidden]) ~ :not([hidden]) {
+  border-color: rgba(255, 255, 255, 0.07);
+}
+}

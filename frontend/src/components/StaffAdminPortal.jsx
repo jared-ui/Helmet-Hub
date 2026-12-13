@@ -1,9 +1,37 @@
+import PasswordInput from './PasswordInput';
+import { PHONE_HINT, cleanPhone, phoneProblem, passwordProblem, cleanName } from '../validators';
 import React, { useState, useEffect } from 'react';
 import {
   LayoutDashboard, CalendarCheck, LogOut, LogIn, ShieldCheck, Package,
   DollarSign, Users, Settings, BarChart3, Search, QrCode, CheckCircle2,
-  AlertTriangle, Printer, Sparkles, RefreshCw, Plus, Camera, Check, Lock, Eye, UserCog, KeyRound, MessageSquare
+  AlertTriangle, Printer, Sparkles, RefreshCw, Plus, Camera, Check, Lock, Eye, UserCog, KeyRound, MessageSquare,
+  UserX, UserCheck, History, X
 } from 'lucide-react';
+
+// Active / Deactivated pill with who, when and why (from users.account_status + status_* columns)
+function AccountStatusCell({ person }) {
+  const active = Number(person.is_active) === 1;
+  return (
+    <div>
+      {active ? (
+        <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-1 text-xs font-bold text-emerald-700">
+          <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" /> Active
+        </span>
+      ) : (
+        <span className="inline-flex items-center gap-1 rounded-full bg-red-50 px-2.5 py-1 text-xs font-bold text-red-700">
+          <span className="h-1.5 w-1.5 rounded-full bg-red-500" /> Deactivated
+        </span>
+      )}
+      {person.status_changed_at && (
+        <div className="mt-1 max-w-[220px] text-[11px] leading-snug text-gray-500">
+          {active ? 'Reactivated' : 'Deactivated'} {formatDateTime(person.status_changed_at).split(',')[0]}
+          {person.status_changed_by_name ? ` by ${person.status_changed_by_name}` : ''}
+          {!active && person.status_reason ? <span className="block italic">"{person.status_reason}"</span> : null}
+        </div>
+      )}
+    </div>
+  );
+}
 import { apiRequest } from '../api';
 import { QRCodeSVG, StatusBadge, formatPHP, formatDateTime } from './QRCodeSVG';
 
@@ -13,8 +41,6 @@ export default function StaffAdminPortal({ user, onNotify }) {
   const [allBookings, setAllBookings] = useState([]); // every booking (dashboard, pick-up, return, reports)
   const [units, setUnits] = useState([]);
   const [catalog, setCatalog] = useState({ helmet_types: [], extras: [], damage_types: [], settings: {} });
-  // Defense helpers (Demo HH-1042, Reset Demo Data) only show while Demo mode is on in Shop Settings
-  const demoOn = String(catalog.settings?.demo_mode ?? '1') === '1';
   const [statsData, setStatsData] = useState({ stats: {}, charges_breakdown: [], feedback: [] });
   const [staffList, setStaffList] = useState([]);
   const [searchCode, setSearchCode] = useState('');
@@ -32,7 +58,7 @@ export default function StaffAdminPortal({ user, onNotify }) {
   const [scanningForHelmetId, setScanningForHelmetId] = useState(null);
 
   // Return & Fee Calculator state (PDF page 11 Screen 7)
-  const [retMinutesOverride, setRetMinutesOverride] = useState(50); // Default 50 mins late to demonstrate PDF worked example!
+  const [retMinutesOverride, setRetMinutesOverride] = useState(0);
   const [retUseCustomLate, setRetUseCustomLate] = useState(false);
   const [retHelmetConds, setRetHelmetConds] = useState({}); // { [booking_helmet_id]: 'ok'|'scratch'|'broken_visor'|'lost' }
   const [retExtraLost, setRetExtraLost] = useState({}); // { [booking_extra_id]: qty }
@@ -41,7 +67,7 @@ export default function StaffAdminPortal({ user, onNotify }) {
   const [unitFilterType, setUnitFilterType] = useState('');
   const [unitFilterSize, setUnitFilterSize] = useState('');
   const [unitFilterStatus, setUnitFilterStatus] = useState('');
-  const [unitShowCount, setUnitShowCount] = useState(50); // 1,200 units in stock: render 50 rows at a time
+  const [unitShowCount, setUnitShowCount] = useState(50); // render 50 rows at a time
   const [newUnitCode, setNewUnitCode] = useState('');
   const [newUnitType, setNewUnitType] = useState(1);
   const [newUnitBrand, setNewUnitBrand] = useState('LS2');
@@ -64,9 +90,15 @@ export default function StaffAdminPortal({ user, onNotify }) {
   const [replyDrafts, setReplyDrafts] = useState({}); // { [feedback_id]: text }
   const [editingReply, setEditingReply] = useState(null);
   const [newStaff, setNewStaff] = useState({ full_name: '', email: '', phone: '', password: '' });
+  // Owner: deactivate / reactivate an account (pop-up asks for the reason)
+  const [statusTarget, setStatusTarget] = useState(null); // { person, kind: 'customer' | 'staff' }
+  const [statusReason, setStatusReason] = useState('');
+  const [statusBusy, setStatusBusy] = useState(false);
+  const [statusHistory, setStatusHistory] = useState(null); // { person, rows }
+  const [customerStatusFilter, setCustomerStatusFilter] = useState('all'); // all | active | deactivated
 
-  // Owner (admin) = view-only: sees every record but changes nothing.
-  // Staff = does all the work (bookings, pick-up, returns, helmets, prices, staff, settings).
+  // Owner (admin) = sees every record; manages accounts (add staff, deactivate / reactivate customers and staff).
+  // Staff = does the shop work (bookings, pick-up, returns, helmets, prices, settings).
   const isOwner = user?.role === 'admin';
   const canEdit = user?.role === 'staff';
 
@@ -132,28 +164,18 @@ export default function StaffAdminPortal({ user, onNotify }) {
     setSection('pickup');
   };
 
-  const openBookingForReturn = (b, presetWorkedExample = false) => {
+  const openBookingForReturn = (b) => {
     setSelectedBooking(b);
     const conds = {};
-    (b.helmets || []).forEach((bh, idx) => {
-      // If presetWorkedExample is clicked, set 2nd helmet (Half-face) to 'scratch' (PHP 50) + 50 mins late (PHP 100) = PHP 150 charges!
-      if (presetWorkedExample && idx === 1) {
-        conds[bh.id] = 'scratch';
-      } else {
-        conds[bh.id] = 'ok';
-      }
+    (b.helmets || []).forEach((bh) => {
+      conds[bh.id] = 'ok';
     });
     setRetHelmetConds(conds);
     setRetExtraLost({});
-    if (presetWorkedExample) {
-      setRetUseCustomLate(true);
-      setRetMinutesOverride(50);
-    } else {
-      setRetUseCustomLate(false);
-      // minutes late measured from the booking's due time (= the longest helmet's due time)
-      const longest = (b.helmets || []).find((h) => Number(h.hours) === Number(b.hours));
-      setRetMinutesOverride(longest?.minutes_late ?? b.computed?.minutes_late ?? 0);
-    }
+    setRetUseCustomLate(false);
+    // minutes late measured from the booking's due time (= the longest helmet's due time)
+    const longest = (b.helmets || []).find((h) => Number(h.hours) === Number(b.hours));
+    setRetMinutesOverride(longest?.minutes_late ?? b.computed?.minutes_late ?? 0);
     setSection('return');
   };
 
@@ -248,7 +270,7 @@ export default function StaffAdminPortal({ user, onNotify }) {
   const handleCompleteReturn = async () => {
     if (!selectedBooking) return;
     try {
-      // Calculate simulated returned_at timestamp if retUseCustomLate is enabled (for defense testing of 50 mins vs 10 mins late)
+      // Return time = now (the server records the real time)
       let returnedAtStr = null;
       if (retUseCustomLate) {
         const dueMs = new Date(selectedBooking.due_at.replace(' ', 'T')).getTime();
@@ -539,10 +561,159 @@ export default function StaffAdminPortal({ user, onNotify }) {
     { id: 'reports', label: 'Reports', icon: BarChart3 },
   ].filter((item) => !(isOwner && item.staffWork)); // the owner has no counter work to do
 
+  const saveAccountStatus = async (e) => {
+    e.preventDefault();
+    if (!statusTarget) return;
+    const { person } = statusTarget;
+    const activate = Number(person.is_active) !== 1;
+    if (!activate && statusReason.trim().length < 3) return onNotify('Give a short reason for deactivating this account.', 'error');
+    setStatusBusy(true);
+    try {
+      await apiRequest('account_status', {
+        method: 'POST',
+        body: { user_id: person.id, active: activate, reason: statusReason.trim() },
+      });
+      onNotify(`${person.full_name} was ${activate ? 'reactivated and can sign in again' : 'deactivated and can no longer sign in'}.`, 'success');
+      setStatusTarget(null);
+      setStatusReason('');
+      loadAll();
+    } catch (err) {
+      onNotify(err.message, 'error');
+    } finally {
+      setStatusBusy(false);
+    }
+  };
+  const openStatusHistory = async (person) => {
+    try {
+      const r = await apiRequest('account_status_history', { params: { user_id: person.id } });
+      setStatusHistory({ person, rows: r.history || [] });
+    } catch (err) {
+      onNotify(err.message, 'error');
+    }
+  };
+  const accountActions = (person, kind) => (
+    <div className="flex flex-nowrap justify-end gap-2 whitespace-nowrap">
+      <button
+        type="button"
+        onClick={() => openStatusHistory(person)}
+        title="Status history"
+        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-gray-300 text-xs font-bold text-gray-600 hover:border-[#FF6B00] hover:text-[#FF6B00]"
+      >
+        <History className="w-3.5 h-3.5" /> History
+      </button>
+      {isOwner &&
+        (Number(person.is_active) === 1 ? (
+          <button
+            type="button"
+            onClick={() => { setStatusReason(''); setStatusTarget({ person, kind }); }}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-red-200 bg-red-50 text-xs font-bold text-red-700 hover:bg-red-100"
+          >
+            <UserX className="w-3.5 h-3.5" /> Deactivate
+          </button>
+        ) : (
+          <button
+            type="button"
+            onClick={() => { setStatusReason(''); setStatusTarget({ person, kind }); }}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-emerald-200 bg-emerald-50 text-xs font-bold text-emerald-700 hover:bg-emerald-100"
+          >
+            <UserCheck className="w-3.5 h-3.5" /> Reactivate
+          </button>
+        ))}
+    </div>
+  );
+
   return (
     <div className="min-h-[calc(100vh-4rem)] flex flex-col md:flex-row">
+      {statusTarget && (() => {
+        const p = statusTarget.person;
+        const activate = Number(p.is_active) !== 1;
+        return (
+          <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm" onClick={() => !statusBusy && setStatusTarget(null)}>
+            <form onSubmit={saveAccountStatus} onClick={(e) => e.stopPropagation()} className="w-full max-w-md rounded-2xl bg-white p-6 shadow-2xl">
+              <div className="flex items-start justify-between gap-3">
+                <div className={`flex h-11 w-11 items-center justify-center rounded-xl ${activate ? 'bg-emerald-50 text-emerald-600' : 'bg-red-50 text-red-600'}`}>
+                  {activate ? <UserCheck className="w-5 h-5" /> : <UserX className="w-5 h-5" />}
+                </div>
+                <button type="button" onClick={() => setStatusTarget(null)} className="text-gray-400 hover:text-gray-700" aria-label="Close">
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+              <h3 className="mt-4 font-heading text-xl font-extrabold text-[#1F2328]">
+                {activate ? 'Reactivate' : 'Deactivate'} {statusTarget.kind === 'staff' ? 'staff' : 'customer'} account?
+              </h3>
+              <p className="mt-1 text-sm text-gray-600">
+                <b>{p.full_name}</b> · {p.email}
+              </p>
+              <p className="mt-3 rounded-xl bg-gray-50 p-3 text-xs leading-relaxed text-gray-600">
+                {activate
+                  ? 'They can sign in again with their old password. Their bookings and feedback were kept.'
+                  : 'They are signed out right away and cannot sign in until you reactivate them. Their bookings, payments and feedback are kept.'}
+              </p>
+              <label className="mt-4 block text-xs font-bold uppercase text-gray-500">
+                Reason {activate ? '(optional)' : '(required)'}
+              </label>
+              <textarea
+                value={statusReason}
+                onChange={(e) => setStatusReason(e.target.value.slice(0, 255))}
+                rows={3}
+                autoFocus
+                required={!activate}
+                minLength={activate ? 0 : 3}
+                placeholder={activate ? 'e.g. Settled the unpaid late fee' : 'e.g. Did not return helmet HH-U012 / repeated no-shows'}
+                className="mt-1 w-full rounded-xl border border-gray-300 px-3 py-2 text-sm outline-none focus:border-[#FF6B00]"
+              />
+              <div className="mt-1 text-right text-[11px] text-gray-400">{statusReason.length}/255</div>
+              <div className="mt-4 flex justify-end gap-2">
+                <button type="button" onClick={() => setStatusTarget(null)} className="rounded-xl border border-gray-300 px-4 py-2 text-sm font-bold">
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={statusBusy}
+                  className={`rounded-xl px-4 py-2 text-sm font-bold text-white disabled:opacity-60 ${activate ? 'bg-emerald-600 hover:bg-emerald-700' : 'bg-red-600 hover:bg-red-700'}`}
+                >
+                  {statusBusy ? 'Saving…' : activate ? 'Reactivate account' : 'Deactivate account'}
+                </button>
+              </div>
+            </form>
+          </div>
+        );
+      })()}
+      {statusHistory && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm" onClick={() => setStatusHistory(null)}>
+          <div onClick={(e) => e.stopPropagation()} className="w-full max-w-md rounded-2xl bg-white p-6 shadow-2xl">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <div className="text-xs font-bold uppercase text-[#FF6B00]">Account status history</div>
+                <h3 className="font-heading text-xl font-extrabold text-[#1F2328]">{statusHistory.person.full_name}</h3>
+              </div>
+              <button type="button" onClick={() => setStatusHistory(null)} className="text-gray-400 hover:text-gray-700" aria-label="Close">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            {statusHistory.rows.length === 0 ? (
+              <p className="mt-4 text-sm text-gray-500">Never deactivated. Active since {formatDateTime(statusHistory.person.created_at).split(',')[0]}.</p>
+            ) : (
+              <ol className="mt-4 space-y-3">
+                {statusHistory.rows.map((h) => (
+                  <li key={h.id} className="flex gap-3">
+                    <span className={`mt-1 h-2.5 w-2.5 shrink-0 rounded-full ${h.action === 'deactivated' ? 'bg-red-500' : 'bg-emerald-500'}`} />
+                    <div className="text-sm">
+                      <div className="font-bold capitalize text-[#1F2328]">{h.action}</div>
+                      <div className="text-xs text-gray-500">
+                        {formatDateTime(h.changed_at)}{h.changed_by_name ? ` · by ${h.changed_by_name}` : ''}
+                      </div>
+                      {h.reason && <div className="mt-0.5 text-xs italic text-gray-600">"{h.reason}"</div>}
+                    </div>
+                  </li>
+                ))}
+              </ol>
+            )}
+          </div>
+        </div>
+      )}
       {/* Left Sidebar (Desktop 1440x900 layout from Figma Prompt 5) */}
-      <aside className="w-full md:w-64 bg-[#1F2328] text-white shrink-0 no-print">
+      <aside className="hh-sidebar w-full md:w-64 bg-[#1F2328] text-white shrink-0 no-print">
         <div className="p-4 border-b border-gray-800 flex items-center justify-between">
           <div>
             <div className="text-xs uppercase tracking-wider text-gray-400 font-semibold">Shop Console</div>
@@ -563,7 +734,7 @@ export default function StaffAdminPortal({ user, onNotify }) {
               <button
                 key={item.id}
                 onClick={() => setSection(item.id)}
-                className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-card text-xs sm:text-sm font-semibold transition whitespace-nowrap ${
+                className={`hh-side-link ${active ? 'is-active' : ''} w-full flex items-center justify-between px-3.5 py-2.5 rounded-card text-xs sm:text-sm font-semibold transition whitespace-nowrap ${
                   active
                     ? 'bg-[#FF6B00] text-white shadow-sm'
                     : 'text-gray-300 hover:bg-gray-800 hover:text-white'
@@ -581,30 +752,10 @@ export default function StaffAdminPortal({ user, onNotify }) {
           })}
         </nav>
 
-        {canEdit && demoOn && (
-        <div className="p-3 mt-4 border-t border-gray-800 hidden md:block">
-          <button
-            onClick={async () => {
-              if (!window.confirm('This erases ALL bookings and restores the demo data. Continue?')) return;
-              try {
-                await apiRequest('reset_demo_worked_example', { method: 'POST' });
-                await loadAll();
-                onNotify('Reset Demo Database: HH-1042 (Rosa Dela Cruz) is ready for Pick-up & Return demo!', 'success');
-              } catch (err) {
-                onNotify(err.message, 'error');
-              }
-            }}
-            className="w-full bg-gray-800 hover:bg-gray-700 text-gray-200 border border-gray-700 rounded-card px-3 py-2 text-xs font-semibold flex items-center justify-center gap-1.5 transition"
-          >
-            <RefreshCw className="w-3.5 h-3.5 text-[#FF6B00]" />
-            Reset Demo Data (HH-1042)
-          </button>
-        </div>
-        )}
       </aside>
 
       {/* Main Content Workspace */}
-      <main className="flex-1 p-4 md:p-6 space-y-6 overflow-y-auto">
+      <main className="hh-main flex-1 min-w-0 p-4 md:p-6 space-y-6 overflow-y-auto">
         {/* Top Search / QR Scan Bar */}
         <div className="bg-white rounded-card border border-gray-200 p-4 shadow-sm flex flex-col sm:flex-row items-center justify-between gap-3 no-print">
           <form onSubmit={handleQuickLookup} className="flex-1 w-full flex items-center gap-2">
@@ -627,35 +778,13 @@ export default function StaffAdminPortal({ user, onNotify }) {
             </button>
           </form>
 
-          {/* Quick Demo Buttons for Defense Presentation */}
-          {canEdit && demoOn && (
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => {
-                const hh1042 = allBookings.find((b) => b.booking_no === 'HH-1042') || allBookings[0];
-                if (hh1042) {
-                  if (['pending', 'confirmed'].includes(hh1042.status)) {
-                    openBookingForPickup(hh1042);
-                  } else {
-                    openBookingForReturn(hh1042, true);
-                  }
-                }
-              }}
-              className="bg-orange-50 hover:bg-orange-100 text-[#FF6B00] border border-orange-200 px-3 py-2 rounded-card text-xs font-bold flex items-center gap-1.5"
-            >
-              <Sparkles className="w-3.5 h-3.5" />
-              Demo HH-1042 (Rosa)
-            </button>
-          </div>
-          )}
         </div>
 
         {isOwner && (
           <div className="bg-blue-50 border border-blue-200 text-blue-900 rounded-card px-4 py-3 text-sm flex items-center gap-2 no-print">
             <Eye className="w-4 h-4 shrink-0" />
             <span>
-              <b>Owner view-only mode.</b> You can see all records: bookings, helmets, sales, prices, staff and reports, and add new staff accounts.
+              <b>Owner view-only mode.</b> You can see all records: bookings, helmets, sales, prices, staff and reports, add new staff accounts, and deactivate or reactivate customer and staff accounts.
               Staff handle all the work at the counter.
             </span>
           </div>
@@ -850,7 +979,7 @@ export default function StaffAdminPortal({ user, onNotify }) {
                         {canEdit && (
                         <div className="flex gap-1.5">
                           <button
-                            onClick={() => openBookingForReturn(b, false)}
+                            onClick={() => openBookingForReturn(b)}
                             className="bg-[#1F2328] hover:bg-gray-800 text-white text-[11px] font-bold px-2.5 py-1 rounded"
                           >
                             Return & Inspect →
@@ -894,7 +1023,7 @@ export default function StaffAdminPortal({ user, onNotify }) {
                         </span>
                         {canEdit && (
                         <button
-                          onClick={() => openBookingForReturn(b, false)}
+                          onClick={() => openBookingForReturn(b)}
                           className="bg-[#FF6B00] hover:bg-orange-600 text-white text-[11px] font-bold px-3 py-1 rounded"
                         >
                           Process Return →
@@ -1263,7 +1392,7 @@ export default function StaffAdminPortal({ user, onNotify }) {
                   ) : (
                     <button
                       type="button"
-                      onClick={() => openBookingForReturn(selectedBooking, true)}
+                      onClick={() => openBookingForReturn(selectedBooking)}
                       className="w-full sm:w-auto bg-[#2E7D32] hover:bg-emerald-700 text-white font-heading font-bold px-6 py-3 rounded-card text-sm"
                     >
                       Rental Active — Proceed to Return Screen →
@@ -1276,7 +1405,7 @@ export default function StaffAdminPortal({ user, onNotify }) {
         )}
 
         {/* =============================================================== */}
-        {/* 3. STAFF RETURN & FEES SCREEN (Figma Prompt 7 + Worked Example) */}
+        {/* 3. STAFF RETURN & FEES SCREEN */}
         {/* =============================================================== */}
         {section === 'return' && (
           <div className="space-y-6">
@@ -1295,7 +1424,7 @@ export default function StaffAdminPortal({ user, onNotify }) {
                   .map((b) => (
                     <button
                       key={b.id}
-                      onClick={() => openBookingForReturn(b, false)}
+                      onClick={() => openBookingForReturn(b)}
                       className={`px-3 py-1.5 rounded-card text-xs font-bold border ${
                         selectedBooking?.id === b.id
                           ? 'bg-[#1F2328] text-white border-[#1F2328]'
@@ -1315,7 +1444,7 @@ export default function StaffAdminPortal({ user, onNotify }) {
                 </p>
                 <BookingPickList
                   list={returnable}
-                  onPick={(b) => openBookingForReturn(b, false)}
+                  onPick={(b) => openBookingForReturn(b)}
                   emptyText="No active or overdue rentals to return right now."
                   actionLabel="Inspect & return"
                 />
@@ -1324,7 +1453,7 @@ export default function StaffAdminPortal({ user, onNotify }) {
               <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
                 {/* Left 2 Columns: Helmet Inspection & Returnable Extras */}
                 <div className="lg:col-span-2 space-y-5">
-                  {/* Header with Late Simulation Toggle for Defense Checklist */}
+                  {/* Return header: booking, due time and late status */}
                   <div className="bg-white rounded-card border border-gray-200 p-5 shadow-sm space-y-4">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div>
@@ -1350,71 +1479,6 @@ export default function StaffAdminPortal({ user, onNotify }) {
                       )}
                     </div>
 
-                    {/* Defense Checklist Simulator Bar: Test 50 mins late vs 10 mins late vs On-time */}
-                    <div className="bg-gray-50 border border-gray-200 rounded-lg p-3 flex flex-wrap items-center justify-between gap-3">
-                      <div className="text-xs">
-                        <span className="font-bold text-[#1F2328]">Defense Return Time Tester:</span>{' '}
-                        <span className="text-gray-600">
-                          Test the 15-minute grace rule & worked example calculation
-                        </span>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setRetUseCustomLate(true);
-                            setRetMinutesOverride(0);
-                          }}
-                          className={`px-2.5 py-1 rounded text-xs font-bold border ${
-                            retUseCustomLate && retMinutesOverride === 0
-                              ? 'bg-[#2E7D32] text-white border-[#2E7D32]'
-                              : 'bg-white text-gray-700'
-                          }`}
-                        >
-                          On Time (0m)
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setRetUseCustomLate(true);
-                            setRetMinutesOverride(10);
-                          }}
-                          className={`px-2.5 py-1 rounded text-xs font-bold border ${
-                            retUseCustomLate && retMinutesOverride === 10
-                              ? 'bg-[#2E7D32] text-white border-[#2E7D32]'
-                              : 'bg-white text-gray-700'
-                          }`}
-                        >
-                          10m Late (Grace = PHP 0)
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setRetUseCustomLate(true);
-                            setRetMinutesOverride(50);
-                          }}
-                          className={`px-2.5 py-1 rounded text-xs font-bold border ${
-                            retUseCustomLate && retMinutesOverride === 50
-                              ? 'bg-[#FF6B00] text-white border-[#FF6B00]'
-                              : 'bg-white text-gray-700'
-                          }`}
-                        >
-                          50m Late (Worked Example = 1 hr)
-                        </button>
-                        <input
-                          type="number"
-                          min={0}
-                          value={retMinutesOverride}
-                          onChange={(e) => {
-                            setRetUseCustomLate(true);
-                            setRetMinutesOverride(Number(e.target.value));
-                          }}
-                          className="w-16 border border-gray-300 rounded px-2 py-1 text-xs font-mono bg-white"
-                          title="Minutes late"
-                        />
-                        <span className="text-xs text-gray-500">mins</span>
-                      </div>
-                    </div>
                   </div>
 
                   {/* Inspect Each Helmet: OK / Scratch (PHP 50) / Broken visor (PHP 200) / Lost */}
@@ -2011,7 +2075,7 @@ export default function StaffAdminPortal({ user, onNotify }) {
                         )}
                         {canEdit && ['active', 'overdue'].includes(b.status) && (
                           <button
-                            onClick={() => openBookingForReturn(b, false)}
+                            onClick={() => openBookingForReturn(b)}
                             className="bg-[#1F2328] text-white text-xs font-bold px-2.5 py-1 rounded"
                           >
                             Return
@@ -2385,6 +2449,11 @@ export default function StaffAdminPortal({ user, onNotify }) {
                             <div className="text-sm font-semibold text-[#1F2328] mt-0.5">{f.customer_name}</div>
                             <div className="text-[11px] text-gray-500">
                               {f.customer_email} · {f.booking_no ? `Rental ${f.booking_no}` : 'General feedback'} · {formatDateTime(f.created_at)}
+                              {f.updated_at && (
+                                <span className="ml-1 font-semibold text-amber-700" title={`Edited ${formatDateTime(f.updated_at)}`}>
+                                  · Edited by customer{f.reply && f.replied_at && f.updated_at > f.replied_at ? ' after your reply' : ''}
+                                </span>
+                              )}
                             </div>
                           </div>
                           <div className="flex flex-col items-end gap-1">
@@ -2484,7 +2553,9 @@ export default function StaffAdminPortal({ user, onNotify }) {
         {section === 'customers' && (() => {
           const q = customerSearch.trim().toLowerCase();
           const shown = customers.filter(
-            (c) => !q || [c.full_name, c.email, c.phone].some((v) => String(v || '').toLowerCase().includes(q))
+            (c) =>
+              (customerStatusFilter === 'all' || (customerStatusFilter === 'active') === (Number(c.is_active) === 1)) &&
+              (!q || [c.full_name, c.email, c.phone].some((v) => String(v || '').toLowerCase().includes(q)))
           );
           const giveResetCode = async (c) => {
             if (!window.confirm(`Did you check a valid ID for ${c.full_name}? A one-time reset code will be created.`)) return;
@@ -2502,6 +2573,7 @@ export default function StaffAdminPortal({ user, onNotify }) {
                   <h2 className="font-heading font-extrabold text-2xl text-[#1F2328]">Customers</h2>
                   <p className="text-xs text-gray-500">
                     Find a customer and see their rentals.{canEdit && ' Forgot password? Check their ID, then give a reset code.'}
+                    {isOwner && ' As Owner you can deactivate an account (it can no longer sign in) and reactivate it later.'}
                   </p>
                 </div>
                 <div className="relative w-full sm:w-80">
@@ -2519,13 +2591,30 @@ export default function StaffAdminPortal({ user, onNotify }) {
                 {[
                   { label: 'Registered customers', value: customers.length },
                   { label: 'With at least 1 booking', value: customers.filter((c) => Number(c.bookings_count) > 0).length },
-                  { label: 'Repeat customers (2+)', value: customers.filter((c) => Number(c.bookings_count) >= 2).length },
+                  { label: 'Deactivated accounts', value: customers.filter((c) => Number(c.is_active) !== 1).length },
                   { label: 'Locked (wrong passwords)', value: customers.filter((c) => c.locked_until && new Date(String(c.locked_until).replace(' ', 'T')) > new Date()).length },
                 ].map((k) => (
                   <div key={k.label} className="bg-white rounded-card border border-gray-200 p-4 shadow-sm">
                     <div className="text-xs text-gray-500 font-semibold">{k.label}</div>
                     <div className="font-heading font-extrabold text-2xl mt-1 text-[#1F2328]">{k.value}</div>
                   </div>
+                ))}
+              </div>
+
+              <div className="flex flex-wrap gap-2">
+                {[
+                  ['all', `All (${customers.length})`],
+                  ['active', `Active (${customers.filter((c) => Number(c.is_active) === 1).length})`],
+                  ['deactivated', `Deactivated (${customers.filter((c) => Number(c.is_active) !== 1).length})`],
+                ].map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => setCustomerStatusFilter(key)}
+                    className={`px-3 py-1.5 rounded-full text-xs font-bold border ${customerStatusFilter === key ? 'bg-[#1F2328] text-white border-[#1F2328]' : 'bg-white text-gray-600 border-gray-300 hover:border-[#FF6B00]'}`}
+                  >
+                    {label}
+                  </button>
                 ))}
               </div>
 
@@ -2555,17 +2644,19 @@ export default function StaffAdminPortal({ user, onNotify }) {
                       <th className="text-right px-4 py-3">Total spent</th>
                       <th className="text-left px-4 py-3">Last booking</th>
                       <th className="text-left px-4 py-3">Joined</th>
+                      <th className="text-left px-4 py-3">Status</th>
                       {canEdit && <th className="text-right px-4 py-3">Password</th>}
+                      <th className="text-right px-4 py-3">Account</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-gray-100">
                     {shown.length === 0 && (
                       <tr>
-                        <td colSpan={7} className="px-4 py-8 text-center text-gray-500">No customers found.</td>
+                        <td colSpan={9} className="px-4 py-8 text-center text-gray-500">No customers found.</td>
                       </tr>
                     )}
                     {shown.map((c) => (
-                      <tr key={c.id} className="hover:bg-gray-50">
+                      <tr key={c.id} className={`hover:bg-gray-50 ${Number(c.is_active) !== 1 ? 'bg-red-50/40' : ''}`}>
                         <td className="px-4 py-3">
                           <div className="font-semibold text-[#1F2328]">{c.full_name}</div>
                           <div className="text-xs text-gray-500">{c.email}</div>
@@ -2575,6 +2666,7 @@ export default function StaffAdminPortal({ user, onNotify }) {
                         <td className="px-4 py-3 text-right font-semibold text-[#FF6B00]">{formatPHP(c.total_spent)}</td>
                         <td className="px-4 py-3 text-gray-600">{c.last_booking ? formatDateTime(c.last_booking) : '—'}</td>
                         <td className="px-4 py-3 text-gray-600">{formatDateTime(c.created_at).split(',')[0]}</td>
+                        <td className="px-4 py-3"><AccountStatusCell person={c} /></td>
                         {canEdit && (
                           <td className="px-4 py-3 text-right">
                             <button
@@ -2586,6 +2678,7 @@ export default function StaffAdminPortal({ user, onNotify }) {
                             </button>
                           </td>
                         )}
+                        <td className="px-4 py-3 text-right">{accountActions(c, 'customer')}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -2604,6 +2697,8 @@ export default function StaffAdminPortal({ user, onNotify }) {
                 <form
                   onSubmit={async (e) => {
                     e.preventDefault();
+                    const bad = phoneProblem(newStaff.phone) || passwordProblem(newStaff.password);
+                    if (bad) return onNotify(bad, 'error');
                     try {
                       await apiRequest('staff_manage', {
                         method: 'POST',
@@ -2624,7 +2719,7 @@ export default function StaffAdminPortal({ user, onNotify }) {
                       type="text"
                       required
                       value={newStaff.full_name}
-                      onChange={(e) => setNewStaff({ ...newStaff, full_name: e.target.value })}
+                      onChange={(e) => setNewStaff({ ...newStaff, full_name: cleanName(e.target.value) })}
                       className="w-full border border-gray-300 rounded px-2.5 py-1.5 text-xs"
                     />
                   </div>
@@ -2639,24 +2734,28 @@ export default function StaffAdminPortal({ user, onNotify }) {
                     />
                   </div>
                   <div>
-                    <label className="block text-xs font-semibold text-gray-600 mb-1">Phone</label>
+                    <label className="block text-xs font-semibold text-gray-600 mb-1">Mobile number</label>
                     <input
-                      type="text"
+                      type="tel"
+                      inputMode="numeric"
                       required
+                      maxLength={11}
+                      pattern="09[0-9]{9}"
+                      title={PHONE_HINT}
+                      placeholder="09171234567"
                       value={newStaff.phone}
-                      onChange={(e) => setNewStaff({ ...newStaff, phone: e.target.value })}
+                      onChange={(e) => setNewStaff({ ...newStaff, phone: cleanPhone(e.target.value) })}
                       className="w-full border border-gray-300 rounded px-2.5 py-1.5 text-xs"
                     />
                   </div>
                   <div>
-                    <label className="block text-xs font-semibold text-gray-600 mb-1">Password (min 8)</label>
-                    <input
-                      type="password"
-                      required
-                      minLength={8}
+                    <label className="block text-xs font-semibold text-gray-600 mb-1">Password</label>
+                    <PasswordInput
                       autoComplete="new-password"
                       value={newStaff.password}
                       onChange={(e) => setNewStaff({ ...newStaff, password: e.target.value })}
+                      placeholder=""
+                      eyeClassName="text-gray-400 hover:text-gray-700"
                       className="w-full border border-gray-300 rounded px-2.5 py-1.5 text-xs"
                     />
                   </div>
@@ -2684,6 +2783,7 @@ export default function StaffAdminPortal({ user, onNotify }) {
                         <th className="py-3 px-4">Phone</th>
                         <th className="py-3 px-4">Role</th>
                         <th className="py-3 px-4">Status</th>
+                        <th className="py-3 px-4 text-right">Account</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-gray-100">
@@ -2694,12 +2794,9 @@ export default function StaffAdminPortal({ user, onNotify }) {
                           <td className="py-3 px-4">{st.phone}</td>
                           <td className="py-3 px-4 uppercase font-bold text-xs text-[#FF6B00]">Staff</td>
                           <td className="py-3 px-4">
-                            {Number(st.is_active) === 1 ? (
-                              <span className="text-xs font-semibold text-emerald-700">Active</span>
-                            ) : (
-                              <span className="text-xs font-semibold text-gray-500">Inactive</span>
-                            )}
+                            <AccountStatusCell person={st} />
                           </td>
+                          <td className="py-3 px-4">{accountActions(st, 'staff')}</td>
                         </tr>
                       ))}
                     </tbody>
@@ -2762,22 +2859,6 @@ export default function StaffAdminPortal({ user, onNotify }) {
                   />
                 </div>
               ))}
-              <div className="flex items-center justify-between border-b border-gray-100 pb-3">
-                <label htmlFor="demo-mode" className="text-sm font-semibold text-gray-700">
-                  Demo Mode
-                  <span className="block text-[11px] font-normal text-gray-500">
-                    Shows Load Worked Example, Demo HH-1042 and Reset Demo Data. Turn off when real customers use the site.
-                  </span>
-                </label>
-                <input
-                  id="demo-mode"
-                  type="checkbox"
-                  disabled={!canEdit}
-                  checked={String(editSettings.demo_mode ?? '1') === '1'}
-                  onChange={(e) => setEditSettings({ ...editSettings, demo_mode: e.target.checked ? '1' : '0' })}
-                  className="h-5 w-5 accent-[#FF6B00]"
-                />
-              </div>
               {canEdit && (
                 <button
                   type="button"

@@ -40,7 +40,7 @@ function getDB(): PDO {
 
     $host = getenv('DB_HOST') ?: '127.0.0.1';
     $port = getenv('DB_PORT') ?: '3306';
-    $dbname = getenv('DB_NAME') ?: 'helmet_rental';
+    $dbname = getenv('DB_NAME') ?: 'rental_helmet';
     $user = getenv('DB_USER') ?: 'root';
     $pass = getenv('DB_PASS') ?: '';
 
@@ -61,10 +61,10 @@ function getDB(): PDO {
             PDO::ATTR_TIMEOUT => 2,
         ]);
 
-        // Check if helmet_rental database exists
+        // Check if rental_helmet database exists
         $stmt = $rootPdo->query("SHOW DATABASES LIKE '{$dbname}'");
         if (!$stmt->fetch()) {
-            $schemaFile = dirname(__DIR__) . '/database/helmet_rental_schema.sql';
+            $schemaFile = dirname(__DIR__) . '/database/rental_helmet_schema.sql';
             if (file_exists($schemaFile)) {
                 $sql = file_get_contents($schemaFile);
                 $rootPdo->exec($sql);
@@ -77,6 +77,8 @@ function getDB(): PDO {
         ]);
         ensureUserProfileColumns($pdo);
         ensureFeedbackColumns($pdo);
+        ensureAccountStatus($pdo);
+        fillMissingNameParts($pdo);
         if (is_file($downFlag)) @unlink($downFlag);
         return $pdo;
     } catch (Throwable $e) {
@@ -102,9 +104,137 @@ function getDB(): PDO {
         }
         ensureUserProfileColumns($pdo);
         ensureFeedbackColumns($pdo);
+        ensureAccountStatus($pdo);
         return $pdo;
     }
 }
+
+/**
+ * Account status (deactivate / reactivate) for existing databases.
+ *  - users.is_active          1 = can sign in, 0 = blocked (the flag every query checks)
+ *  - users.account_status     readable copy of is_active: 'active' or 'deactivated'.
+ *                             Computed by the database itself, so it can never disagree with is_active.
+ *  - users.status_changed_at / status_changed_by / status_reason   the last change
+ *  - account_status_history   one row per deactivation or reactivation (who, when, why)
+ */
+function ensureAccountStatus(PDO $pdo): void {
+    $sqlite = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'sqlite';
+    if ($sqlite) {
+        $cols = array_column($pdo->query("PRAGMA table_xinfo(users)")->fetchAll(), 'name');
+        $add = [
+            'status_changed_at' => 'TEXT NULL',
+            'status_changed_by' => 'INTEGER NULL',
+            'status_reason' => 'TEXT NULL',
+            'account_status' => "TEXT GENERATED ALWAYS AS (CASE WHEN is_active = 1 THEN 'active' ELSE 'deactivated' END) VIRTUAL",
+        ];
+        foreach ($add as $name => $def) {
+            if (!in_array($name, $cols, true)) $pdo->exec("ALTER TABLE users ADD COLUMN {$name} {$def}");
+        }
+        $pdo->exec("
+            CREATE TABLE IF NOT EXISTS account_status_history (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              user_id INTEGER NOT NULL,
+              action TEXT NOT NULL,
+              reason TEXT NULL,
+              changed_by INTEGER NULL,
+              changed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+              FOREIGN KEY (changed_by) REFERENCES users(id)
+            )
+        ");
+        return;
+    }
+    $cols = [];
+    foreach ($pdo->query("SHOW COLUMNS FROM users")->fetchAll() as $c) $cols[$c['Field']] = true;
+    if (!isset($cols['account_status'])) {
+        $pdo->exec("ALTER TABLE users ADD COLUMN account_status VARCHAR(12)
+                    AS (IF(is_active = 1, 'active', 'deactivated')) VIRTUAL AFTER is_active");
+    }
+    $add = [
+        'status_changed_at' => 'DATETIME NULL AFTER account_status',
+        'status_changed_by' => 'INT NULL AFTER status_changed_at',
+        'status_reason' => 'VARCHAR(255) NULL AFTER status_changed_by',
+    ];
+    foreach ($add as $name => $def) {
+        if (!isset($cols[$name])) $pdo->exec("ALTER TABLE users ADD COLUMN {$name} {$def}");
+    }
+    $pdo->exec("
+        CREATE TABLE IF NOT EXISTS account_status_history (
+          id          INT AUTO_INCREMENT PRIMARY KEY,
+          user_id     INT NOT NULL,
+          action      ENUM('deactivated','reactivated') NOT NULL,
+          reason      VARCHAR(255) NULL,
+          changed_by  INT NULL,
+          changed_at  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+          FOREIGN KEY (changed_by) REFERENCES users(id)
+        )
+    ");
+}
+
+/**
+ * Split a full name into first name and last name for the users table.
+ * "Rosa Dela Cruz" -> ["Rosa", "Dela Cruz"]; a middle initial like "A." is dropped.
+ */
+function splitFullName(string $full): array {
+    $parts = preg_split('/\s+/u', trim($full)) ?: [];
+    if (count($parts) > 2) {
+        $parts = array_values(array_filter($parts, fn($p, $i) => $i === 0 || !preg_match('/^\p{L}\.?$/u', $p), ARRAY_FILTER_USE_BOTH));
+    }
+    if (count($parts) < 2) return [$parts[0] ?? $full, $parts[0] ?? $full];
+    $first = array_shift($parts);
+    return [$first, implode(' ', $parts)];
+}
+
+/** Any account (owner, staff, older customers) with an empty first / last name gets them from full_name. */
+function fillMissingNameParts(PDO $pdo): void {
+    $rows = $pdo->query("SELECT id, full_name FROM users WHERE first_name IS NULL OR first_name = '' OR last_name IS NULL OR last_name = ''")->fetchAll();
+    $upd = $pdo->prepare("UPDATE users SET first_name = COALESCE(NULLIF(first_name, ''), ?), last_name = COALESCE(NULLIF(last_name, ''), ?) WHERE id = ?");
+    foreach ($rows as $r) {
+        [$first, $last] = splitFullName((string)$r['full_name']);
+        $upd->execute([$first, $last, $r['id']]);
+    }
+}
+
+/**
+ * Owner deactivates or reactivates a customer or staff account.
+ * Returns an error message, or null when it worked.
+ */
+function setAccountStatus(PDO $pdo, array $me, int $uid, bool $active, string $reason): ?string {
+    $stmt = $pdo->prepare("SELECT id, role, is_active FROM users WHERE id = ?");
+    $stmt->execute([$uid]);
+    $target = $stmt->fetch();
+    if (!$target) return 'Account not found.';
+    if ((int)$target['id'] === (int)$me['id']) return 'You cannot deactivate your own account.';
+    if ($target['role'] === 'admin') return 'The Owner account cannot be deactivated.';
+    if ((int)$target['is_active'] === ($active ? 1 : 0)) {
+        return $active ? 'This account is already active.' : 'This account is already deactivated.';
+    }
+    $reason = trim($reason);
+    if (!$active && mb_strlen($reason) < 3) return 'Give a short reason for deactivating this account.';
+    if (mb_strlen($reason) > 255) return 'Keep the reason under 255 characters.';
+    if (!$active && $target['role'] === 'customer') {
+        $out = $pdo->prepare("SELECT COUNT(*) FROM bookings WHERE customer_id = ? AND status IN ('active', 'overdue')");
+        $out->execute([$uid]);
+        if ((int)$out->fetchColumn() > 0) {
+            return 'This customer still has a helmet out. Process the return first, then deactivate.';
+        }
+    }
+    $now = date('Y-m-d H:i:s');
+    $pdo->beginTransaction();
+    $pdo->prepare("
+        UPDATE users
+        SET is_active = ?, status_changed_at = ?, status_changed_by = ?, status_reason = ?,
+            reset_code_hash = NULL, reset_expires = NULL
+        WHERE id = ?
+    ")->execute([$active ? 1 : 0, $now, (int)$me['id'], $reason !== '' ? $reason : null, $uid]);
+    $pdo->prepare("INSERT INTO account_status_history (user_id, action, reason, changed_by, changed_at) VALUES (?, ?, ?, ?, ?)")
+        ->execute([$uid, $active ? 'reactivated' : 'deactivated', $reason !== '' ? $reason : null, (int)$me['id'], $now]);
+    $pdo->commit();
+    return null;
+}
+
+const DEACTIVATED_ERROR = 'This account has been deactivated. Please contact HelmetHub staff for help.';
 
 /**
  * Ensure split name and gender columns exist on the users table for existing databases.
@@ -157,7 +287,8 @@ function ensureFeedbackColumns(PDO $pdo): void {
     if ($pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'sqlite') {
         $cols = [];
         foreach ($pdo->query("PRAGMA table_info(feedback)")->fetchAll() as $c) $cols[$c['name']] = $c;
-        if (!$cols || (!(int)$cols['booking_id']['notnull'] && isset($cols['is_hidden']))) return;
+        if (!$cols) return;
+        if ((int)$cols['booking_id']['notnull'] || !isset($cols['is_hidden'])) {
         // SQLite cannot change a NOT NULL column, so rebuild the table and copy the rows over
         $pdo->exec("
             CREATE TABLE feedback_new (
@@ -179,6 +310,10 @@ function ensureFeedbackColumns(PDO $pdo): void {
             DROP TABLE feedback;
             ALTER TABLE feedback_new RENAME TO feedback;
         ");
+        }
+        // Customers can edit their feedback: remember when (shown as "Edited")
+        $names = array_column($pdo->query("PRAGMA table_info(feedback)")->fetchAll(), 'name');
+        if (!in_array('updated_at', $names, true)) $pdo->exec("ALTER TABLE feedback ADD COLUMN updated_at TEXT NULL");
         return;
     }
     $cols = [];
@@ -191,6 +326,7 @@ function ensureFeedbackColumns(PDO $pdo): void {
         'replied_by' => 'INT NULL',
         'replied_at' => 'DATETIME NULL',
         'is_hidden' => 'TINYINT(1) NOT NULL DEFAULT 0',
+        'updated_at' => 'DATETIME NULL',   // set when the customer edits their feedback
     ];
     foreach ($add as $name => $def) {
         if (!isset($cols[$name])) $pdo->exec("ALTER TABLE feedback ADD COLUMN {$name} {$def}");
@@ -402,6 +538,7 @@ function initSqliteSchema(PDO $pdo): void {
           replied_at TEXT NULL,
           is_hidden INTEGER NOT NULL DEFAULT 0,
           created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          updated_at TEXT NULL,
           FOREIGN KEY (booking_id) REFERENCES bookings(id) ON DELETE CASCADE,
           FOREIGN KEY (customer_id) REFERENCES users(id)
         );
@@ -465,7 +602,7 @@ function initSqliteSchema(PDO $pdo): void {
           (16, 'OF-XL-01', 3, 'Spyder', 'XL', 'Black',        'available');
     ");
 
-    // Stock: top every type + size up to 100 helmets (1,200 units), e.g. FF-M-04 ... FF-M-100
+    // Stock: top every type + size up to 10 helmets (3 types x 4 sizes x 10 = 120 units), e.g. FF-M-04 ... FF-M-10
     $stmtUnit = $pdo->prepare("INSERT INTO helmet_units (code, helmet_type_id, brand, size, color, status) VALUES (?, ?, ?, ?, ?, 'available')");
     $brands = ['LS2', 'HJC', 'EVO', 'Spyder', 'Zebra'];
     $colors = ['Black', 'Matte Black', 'White', 'Carbon Gray', 'Racing Red', 'Cobalt Blue', 'Nardo Gray', 'Safety Orange'];
@@ -473,7 +610,7 @@ function initSqliteSchema(PDO $pdo): void {
         foreach (['S', 'M', 'L', 'XL'] as $size) {
             $cnt = $pdo->prepare("SELECT COUNT(*) FROM helmet_units WHERE helmet_type_id = ? AND size = ?");
             $cnt->execute([$typeId, $size]);
-            for ($i = (int)$cnt->fetchColumn() + 1; $i <= 100; $i++) {
+            for ($i = (int)$cnt->fetchColumn() + 1; $i <= 10; $i++) {
                 $stmtUnit->execute([sprintf('%s-%s-%02d', $prefix, $size, $i), $typeId, $brands[$i % 5], $size, $colors[$i % 8]]);
             }
         }
@@ -481,9 +618,8 @@ function initSqliteSchema(PDO $pdo): void {
 
     $stmtUser = $pdo->prepare("INSERT INTO users (id, full_name, email, phone, password_hash, role, privacy_consent_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
     $users = [
-        [1, 'Jasmir Saddalani', 'admin@gmail.com',      '09171111111', $hashAdmin, 'admin',    $now, $now],
+        [1, 'Jared Tuason',     'admin@gmail.com',      '09171111111', $hashAdmin, 'admin',    $now, $now],
         [2, 'Marco Reyes',      'staff@gmail.com',      '09172222222', $hashStaff, 'staff',    $now, $now],
-        [3, 'Elena Santos',     'elena@helmethub.test', '09173333333', $hashStaff, 'staff',    $now, $now],
         [4, 'Rosa Dela Cruz',   'rosa@gmail.com',       '09175555555', $hashCust,  'customer', $now, $now],
         [5, 'Carlo Mendoza',    'carlo@example.test',   '09176666666', $hashCust,  'customer', $now, $now],
         [6, 'Angela Bautista',  'angela@example.test',  '09177777777', $hashCust,  'customer', $now, $now],
@@ -493,8 +629,9 @@ function initSqliteSchema(PDO $pdo): void {
     foreach ($users as $u) {
         $stmtUser->execute($u);
     }
+    fillMissingNameParts($pdo);
 
-    // Seed Booking 1: HH-1042 (Rosa Dela Cruz - Worked example in PDF: Full-face M + Half-face L, 3 hrs, Balaclava + Gloves = PHP 775, ready for Pick-up)
+    // Seed Booking 1: HH-1042 (Rosa Dela Cruz - Worked example in PDF: Full-face M + Half-face L, 3 hrs, Balaclava + Gloves = PHP 290 at current prices, ready for Pick-up)
     $pdo->exec("
         INSERT INTO bookings (
           id, booking_no, customer_id, pickup_at, hours, due_at, status,
@@ -502,27 +639,27 @@ function initSqliteSchema(PDO $pdo): void {
           deposit_type, deposit_total, deposit_status, handled_by, created_at
         ) VALUES (
           1, 'HH-1042', 4, '{$pickup1}', 3, '{$due1}', 'confirmed',
-          675.00, 100.00, 0.00, 'gcash', 'paid',
+          270.00, 20.00, 0.00, 'gcash', 'paid',
           'cash', 1500.00, 'pending', 2, '{$now}'
         );
 
         INSERT INTO booking_helmets (id, booking_id, helmet_type_id, size, hourly_rate, hours, line_total, deposit_amount) VALUES
-          (1, 1, 1, 'M', 150.00, 3, 450.00, 1000.00),
-          (2, 1, 2, 'L',  75.00, 3, 225.00,  500.00);
+          (1, 1, 1, 'M', 50.00, 3, 150.00, 1000.00),
+          (2, 1, 2, 'L', 40.00, 3, 120.00,  500.00);
 
         INSERT INTO booking_extras (id, booking_id, extra_id, qty, unit_price, line_total, returned_qty) VALUES
-          (1, 1, 1, 1, 50.00, 50.00, 0),
-          (2, 1, 6, 1, 50.00, 50.00, 0);
+          (1, 1, 1, 1, 10.00, 10.00, 0),
+          (2, 1, 6, 1, 10.00, 10.00, 0);
 
         INSERT INTO payments (booking_id, purpose, method, amount, reference_no, status, handled_by, created_at) VALUES
-          (1, 'rental', 'gcash', 775.00, 'GC-908172635', 'confirmed', 2, '{$now}');
+          (1, 'rental', 'gcash', 290.00, 'GC-908172635', 'confirmed', 2, '{$now}');
 
         INSERT INTO booking_status_history (booking_id, status, note, changed_by, created_at) VALUES
           (1, 'pending', 'Booking created by Rosa Dela Cruz (GCash ref: GC-908172635)', 4, '{$now}'),
           (1, 'confirmed', 'GCash payment verified by Marco Reyes', 2, '{$now}');
 
         INSERT INTO notifications (user_id, booking_id, title, message, is_read, created_at) VALUES
-          (4, 1, 'Booking Confirmed (HH-1042)', 'Your GCash payment of PHP 775.00 has been verified. Show your QR code at the shop for pick-up.', 0, '{$now}');
+          (4, 1, 'Booking Confirmed (HH-1042)', 'Your GCash payment of PHP 290.00 has been verified. Show your QR code at the shop for pick-up.', 0, '{$now}');
     ");
 
     // Seed Booking 2: HH-1041 (Carlo Mendoza - Active rental currently out)
@@ -533,21 +670,21 @@ function initSqliteSchema(PDO $pdo): void {
           deposit_type, deposit_total, id_type, id_last4, deposit_status, handled_by, created_at
         ) VALUES (
           2, 'HH-1041', 5, '{$pickup3}', 3, '{$due3}', '{$pickup3}', 'active',
-          450.00, 50.00, 0.00, 'cash', 'paid',
+          150.00, 10.00, 0.00, 'cash', 'paid',
           'id', 0.00, 'PhilSys National ID', '4829', 'held', 2, '{$pickup3}'
         );
 
         INSERT INTO booking_helmets (id, booking_id, helmet_type_id, size, helmet_unit_id, hourly_rate, hours, line_total, deposit_amount) VALUES
-          (3, 2, 1, 'L', 5, 150.00, 3, 450.00, 1000.00);
+          (3, 2, 1, 'L', 5, 50.00, 3, 150.00, 1000.00);
 
         INSERT INTO booking_extras (id, booking_id, extra_id, qty, unit_price, line_total, returned_qty) VALUES
-          (3, 2, 5, 1, 50.00, 50.00, 0);
+          (3, 2, 5, 1, 10.00, 10.00, 0);
 
         INSERT INTO inspections (booking_helmet_id, stage, result, notes, inspected_by, inspected_at) VALUES
           (3, 'pickup', 'ok', 'Clean visor and shell', 2, '{$pickup3}');
 
         INSERT INTO payments (booking_id, purpose, method, amount, status, handled_by, created_at) VALUES
-          (2, 'rental', 'cash', 500.00, 'confirmed', 2, '{$pickup3}');
+          (2, 'rental', 'cash', 160.00, 'confirmed', 2, '{$pickup3}');
 
         INSERT INTO booking_status_history (booking_id, status, note, changed_by, created_at) VALUES
           (2, 'pending', 'Booking created by Carlo Mendoza', 5, '{$pickup3}'),
@@ -563,21 +700,21 @@ function initSqliteSchema(PDO $pdo): void {
           deposit_type, deposit_total, deposit_status, handled_by, created_at
         ) VALUES (
           3, 'HH-1040', 6, '{$pickup2}', 3, '{$due2}', '{$pickup2}', 'overdue',
-          225.00, 50.00, 0.00, 'gcash', 'paid',
+          120.00, 10.00, 0.00, 'gcash', 'paid',
           'cash', 500.00, 'held', 2, '{$pickup2}'
         );
 
         INSERT INTO booking_helmets (id, booking_id, helmet_type_id, size, helmet_unit_id, hourly_rate, hours, line_total, deposit_amount) VALUES
-          (4, 3, 2, 'M', 9, 75.00, 3, 225.00, 500.00);
+          (4, 3, 2, 'M', 9, 40.00, 3, 120.00, 500.00);
 
         INSERT INTO booking_extras (id, booking_id, extra_id, qty, unit_price, line_total, returned_qty) VALUES
-          (4, 3, 4, 1, 50.00, 50.00, 0);
+          (4, 3, 4, 1, 10.00, 10.00, 0);
 
         INSERT INTO inspections (booking_helmet_id, stage, result, notes, inspected_by, inspected_at) VALUES
           (4, 'pickup', 'ok', 'No damage at check-out', 2, '{$pickup2}');
 
         INSERT INTO payments (booking_id, purpose, method, amount, reference_no, status, handled_by, created_at) VALUES
-          (3, 'rental', 'gcash', 275.00, 'GC-11223344', 'confirmed', 2, '{$pickup2}'),
+          (3, 'rental', 'gcash', 130.00, 'GC-11223344', 'confirmed', 2, '{$pickup2}'),
           (3, 'deposit_in', 'cash', 500.00, NULL, 'confirmed', 2, '{$pickup2}');
 
         INSERT INTO booking_status_history (booking_id, status, note, changed_by, created_at) VALUES
@@ -599,7 +736,7 @@ function initSqliteSchema(PDO $pdo): void {
 function seedDemoFeedback(PDO $pdo): void {
     if ((int)$pdo->query("SELECT COUNT(*) FROM feedback")->fetchColumn() > 0) return;
     $rates = [1 => 50, 2 => 40, 3 => 30];
-    $deposits = [1 => 500, 2 => 300, 3 => 200];
+    $deposits = [1 => 1000, 2 => 500, 3 => 250];
     // [customer_id, days ago, helmet type, size, hours, stars, comment, cash deposit?]
     $demo = [
         [5, 12, 1, 'L', 3, 5, 'Helmet was super clean and fit perfectly. Pick-up took less than 5 minutes with the QR code.', true],
@@ -643,6 +780,33 @@ function seedDemoFeedback(PDO $pdo): void {
     }
 }
 
+// ---------- Form rules (same as frontend/src/validators.js) ----------
+
+// Philippine mobile number: exactly 11 digits starting with 09. "+63 917..." is accepted and stored as "0917...".
+function phPhoneOrNull($raw): ?string {
+    $digits = preg_replace('/\D/', '', (string)$raw);
+    if (strlen($digits) === 12 && str_starts_with($digits, '63')) $digits = '0' . substr($digits, 2);
+    return preg_match('/^09\d{9}$/', $digits) ? $digits : null;
+}
+
+const PHONE_ERROR = 'Mobile number must be 11 digits and start with 09 (e.g. 09171234567).';
+
+// Password strength (PASKIL rules): 8+ characters, upper and lowercase letters, a number and a symbol.
+function passwordProblem(string $pw): ?string {
+    $missing = [];
+    if (strlen($pw) < 8) $missing[] = '8+ characters';
+    if (!preg_match('/[A-Z]/', $pw)) $missing[] = 'an uppercase letter';
+    if (!preg_match('/[a-z]/', $pw)) $missing[] = 'a lowercase letter';
+    if (!preg_match('/[0-9]/', $pw)) $missing[] = 'a number';
+    if (!preg_match('/[^A-Za-z0-9]/', $pw)) $missing[] = 'a symbol';
+    return $missing ? 'Password needs ' . implode(', ', $missing) . '.' : null;
+}
+
+// Names: letters (with ñ / accents), spaces, hyphens, periods and apostrophes.
+function isValidPersonName(string $name, int $max = 60): bool {
+    return $name !== '' && mb_strlen($name) <= $max && preg_match("/^[\p{L}][\p{L}\s.'-]*$/u", $name) === 1;
+}
+
 function jsonResponse($data, int $status = 200): void {
     http_response_code($status);
     echo json_encode($data);
@@ -664,6 +828,10 @@ function currentUser(PDO $pdo): ?array {
         $cached = $stmt->fetch() ?: null;
         if (!$cached) {
             $_SESSION = [];   // account deleted or deactivated -> drop the session
+            $gone = $pdo->prepare("SELECT is_active FROM users WHERE id = ?");
+            $gone->execute([$uid]);
+            $row = $gone->fetch();
+            $GLOBALS['hh_session_deactivated'] = $row && (int)$row['is_active'] === 0;
         }
     }
     return $cached;
@@ -671,7 +839,10 @@ function currentUser(PDO $pdo): ?array {
 
 function requireLogin(PDO $pdo): array {
     $u = currentUser($pdo);
-    if (!$u) jsonResponse(['error' => 'Please sign in first.'], 401);
+    if (!$u) {
+        $deact = !empty($GLOBALS['hh_session_deactivated']);
+        jsonResponse(['error' => $deact ? DEACTIVATED_ERROR : 'Please sign in first.', 'deactivated' => $deact], 401);
+    }
     return $u;
 }
 

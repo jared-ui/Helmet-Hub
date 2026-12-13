@@ -1,4 +1,16 @@
 import React, { useState, useEffect, useMemo } from 'react';
+import ThemeToggle from './ThemeToggle';
+import { Menu as MenuIcon, X as CloseIcon } from 'lucide-react';
+
+// Homepage sections in the top nav, footer and phone menu (in page order).
+// The safety banner belongs to "How it works" (it repeats step 3), add-ons belong to "Rent a helmet".
+const NAV_SECTIONS = [
+  { id: 'fleet', label: 'Rent a helmet' },
+  { id: 'how-it-works', label: 'How it works', alsoCovers: ['safety'] },
+  { id: 'reviews', label: 'Reviews' },
+  { id: 'faq', label: 'FAQ' },
+  { id: 'location', label: 'Location' },
+];
 import { apiRequest } from '../api';
 import { QRCodeSVG, StatusBadge, formatPHP, formatDateTime } from './QRCodeSVG';
 import LegalModal from './LegalModal';
@@ -163,6 +175,45 @@ export default function CustomerPortal({
   const [checkoutStep, setCheckoutStep] = useState('summary'); // 'summary' | 'payment'
   const [showBookingsModal, setShowBookingsModal] = useState(false);
   const [showNotifModal, setShowNotifModal] = useState(false);
+  // Top nav stays pinned; it turns solid once the page scrolls past the top
+  const [navSolid, setNavSolid] = useState(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  // Which homepage section is on screen (highlighted in the nav)
+  const [activeSection, setActiveSection] = useState('');
+  useEffect(() => {
+    // The active section is the one under a line 40% down the screen
+    const ids = NAV_SECTIONS.flatMap((s) => [s.id, ...(s.alsoCovers || [])].map((id) => [id, s.id]));
+    let frame = 0;
+    const update = () => {
+      frame = 0;
+      const line = window.innerHeight * 0.4;
+      let current = '';
+      for (const [id, navId] of ids) {
+        const r = document.getElementById(id)?.getBoundingClientRect();
+        if (r && r.top <= line && r.bottom > line) current = navId;
+      }
+      setActiveSection(current);
+    };
+    const onScroll = () => { if (!frame) frame = requestAnimationFrame(update); };
+    update();
+    window.addEventListener('scroll', onScroll, { passive: true });
+    window.addEventListener('resize', onScroll);
+    return () => {
+      window.removeEventListener('scroll', onScroll);
+      window.removeEventListener('resize', onScroll);
+      if (frame) cancelAnimationFrame(frame);
+    };
+  }, []);
+  const goToSection = (id) => {
+    setMobileMenuOpen(false);
+    document.getElementById(id)?.scrollIntoView({ behavior: 'smooth' });
+  };
+  useEffect(() => {
+    const onScroll = () => setNavSolid(window.scrollY > 24);
+    onScroll();
+    window.addEventListener('scroll', onScroll, { passive: true });
+    return () => window.removeEventListener('scroll', onScroll);
+  }, []);
   const [showSizeGuide, setShowSizeGuide] = useState(false);
 
   // Checkout fields (PDF rules)
@@ -188,8 +239,6 @@ export default function CustomerPortal({
   const [notifications, setNotifications] = useState([]);
   const [ratingVal, setRatingVal] = useState(5);
   const [ratingComment, setRatingComment] = useState('');
-  // "Load Worked Example" is a defense helper: shown only while Demo mode is on (Shop Settings)
-  const demoOn = String(catalog.settings?.demo_mode ?? '1') === '1';
 
   const pickupAtStr = `${date} ${time}:00`;
   const todayStr = toDateStr(new Date());
@@ -276,6 +325,17 @@ export default function CustomerPortal({
 
   // Homepage "What riders say" (real ratings customers left after returning)
   const [showFeedbackModal, setShowFeedbackModal] = useState(false);
+  const [editingReview, setEditingReview] = useState(null); // the signed-in customer's own review being edited
+  const deleteMyReview = async (r) => {
+    if (!window.confirm('Delete your review? It will be removed from the website, together with any reply from the shop.')) return;
+    try {
+      await apiRequest('my_feedback_edit', { method: 'POST', body: { sub_action: 'delete', feedback_id: r.id } });
+      onNotify?.('Your review was deleted.', 'success');
+      loadReviews();
+    } catch (err) {
+      onNotify?.(err.message, 'error');
+    }
+  };
   const [showAllReviews, setShowAllReviews] = useState(false);
   const loadReviews = (all = showAllReviews) =>
     apiRequest('public_reviews', { params: { limit: all ? 100 : 6 } })
@@ -467,24 +527,6 @@ export default function CustomerPortal({
     );
   };
 
-  const applyWorkedExample = () => {
-    setCardHours({ 1: 3, 2: 3, 3: 3 });
-    setSizes({ 1: 'M', 2: 'L', 3: 'M' });
-    setCardQuantities({ 1: 1, 2: 1, 3: 1 });
-    // Use the live prices from the database (Full-face ₱50/hr, Half-face ₱40/hr)
-    const ff = helmetsList.find((h) => h.id === 1);
-    const hf = helmetsList.find((h) => h.id === 2);
-    setCartHelmets([
-      { helmet_type_id: 1, name: 'Full-face', size: 'M', rate: ff?.rate ?? 50, deposit: ff?.deposit ?? 500, qty: 1, hours: 3 },
-      { helmet_type_id: 2, name: 'Half-face', size: 'L', rate: hf?.rate ?? 40, deposit: hf?.deposit ?? 300, qty: 1, hours: 3 },
-    ]);
-    const bal = extrasList.find((e) => e.name === 'Balaclava');
-    const glv = extrasList.find((e) => e.name === 'Gloves');
-    setSelectedExtraIds([bal?.id || 1, glv?.id || 6]);
-    setCheckoutStep('summary');
-    setShowCart(true);
-    onNotify('Loaded PDF Worked Example: Full-face M (1) + Half-face L (1) (3 hrs) + Balaclava + Gloves = ₱290', 'success');
-  };
 
   const helmetCount = useMemo(
     () => cartHelmets.reduce((sum, h) => sum + (h.qty || 1), 0),
@@ -649,7 +691,13 @@ export default function CustomerPortal({
 
   return (
     <div className="min-h-screen bg-[#f4f3ef] text-[#171815]">
-      <header className="absolute inset-x-0 top-0 z-30 border-b border-white/15 text-white">
+      <header
+        className={`fixed inset-x-0 top-0 z-40 border-b text-white transition-colors duration-300 ${
+          navSolid || mobileMenuOpen
+            ? 'hh-nav-solid border-white/10 bg-[#151614]/95 shadow-lg backdrop-blur-md'
+            : 'border-white/15 bg-transparent'
+        }`}
+      >
         <div className="mx-auto flex h-16 max-w-[1440px] items-center justify-between px-4 sm:h-20 sm:px-5 lg:px-10">
           <button
             className="flex items-center gap-2.5"
@@ -665,21 +713,27 @@ export default function CustomerPortal({
           </button>
 
           <nav
-            className="hidden items-center gap-8 text-sm font-semibold md:flex"
+            className="hidden items-center gap-5 text-sm font-semibold lg:flex xl:gap-7"
             aria-label="Main navigation"
           >
-            <button onClick={scrollToFleet} className="transition hover:text-[#ff8a49]">
-              Rent a helmet
-            </button>
-            <a href="#how-it-works" className="transition hover:text-[#ff8a49]">
-              How it works
-            </a>
-            <a href="#safety" className="transition hover:text-[#ff8a49]">
-              Safety
-            </a>
-            <a href="#reviews" className="transition hover:text-[#ff8a49]">
-              Feedback
-            </a>
+            {NAV_SECTIONS.map((s) => (
+              <a
+                key={s.id}
+                href={`#${s.id}`}
+                onClick={(e) => {
+                  e.preventDefault();
+                  goToSection(s.id);
+                }}
+                aria-current={activeSection === s.id ? 'location' : undefined}
+                className={`relative whitespace-nowrap py-1 transition hover:text-[#ff8a49] ${
+                  activeSection === s.id
+                    ? 'text-[#ff8a49] after:absolute after:inset-x-0 after:-bottom-1 after:h-0.5 after:rounded-full after:bg-[#ff6b16]'
+                    : ''
+                }`}
+              >
+                {s.label}
+              </a>
+            ))}
             {user && (
               <button
                 onClick={() => {
@@ -699,6 +753,16 @@ export default function CustomerPortal({
           </nav>
 
           <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen((o) => !o)}
+              className="grid size-10 place-items-center rounded-full border border-white/25 transition hover:bg-white/10 lg:hidden"
+              aria-label={mobileMenuOpen ? 'Close menu' : 'Open menu'}
+              aria-expanded={mobileMenuOpen}
+            >
+              {mobileMenuOpen ? <CloseIcon className="h-[18px] w-[18px]" /> : <MenuIcon className="h-[18px] w-[18px]" />}
+            </button>
+            <ThemeToggle className="border-white/25 text-white hover:bg-white/10" />
             <button
               onClick={() => {
                 if (!user) {
@@ -740,6 +804,56 @@ export default function CustomerPortal({
             )}
           </div>
         </div>
+
+        {/* PHONE MENU: every homepage section (the desktop nav is hidden on phones) */}
+        {mobileMenuOpen && (
+          <nav
+            className="border-t border-white/10 bg-[#151614]/98 px-4 pb-5 pt-2 backdrop-blur-md lg:hidden"
+            aria-label="Phone menu"
+          >
+            {NAV_SECTIONS.map((s) => (
+              <a
+                key={s.id}
+                href={`#${s.id}`}
+                onClick={(e) => {
+                  e.preventDefault();
+                  goToSection(s.id);
+                }}
+                className={`flex items-center justify-between rounded-xl px-4 py-3.5 text-base font-bold transition hover:bg-white/10 ${
+                  activeSection === s.id ? 'bg-white/10 text-[#ff8a49]' : 'text-white'
+                }`}
+              >
+                {s.label}
+                <Icon name="arrow" size={16} />
+              </a>
+            ))}
+            <div className="mt-3 grid grid-cols-2 gap-2 border-t border-white/10 pt-4">
+              {user && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    loadMyBookings();
+                    setShowBookingsModal(true);
+                  }}
+                  className="rounded-xl border border-white/20 px-4 py-3 text-sm font-bold"
+                >
+                  My Bookings ({myBookings.length})
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileMenuOpen(false);
+                  onNavigate?.(user ? 'account' : 'login');
+                }}
+                className={`rounded-xl bg-[#ff6b16] px-4 py-3 text-sm font-extrabold text-white ${user ? '' : 'col-span-2'}`}
+              >
+                {user ? 'My account' : 'Sign in'}
+              </button>
+            </div>
+          </nav>
+        )}
       </header>
 
       <main>
@@ -846,14 +960,6 @@ export default function CustomerPortal({
                 Premium protection for quick city runs, passenger rides, and longer journeys. Every
                 helmet is inspected and sanitized.
               </p>
-              {demoOn && (
-                <button
-                  onClick={applyWorkedExample}
-                  className="inline-flex items-center gap-1.5 rounded-full bg-[#1c1e1b] px-4 py-2 text-xs font-extrabold text-white transition hover:bg-[#ff6b16]"
-                >
-                  <Icon name="spark" size={15} /> Load Worked Example (Full-face M + Half-face L · ₱290)
-                </button>
-              )}
             </div>
           </div>
 
@@ -1296,7 +1402,10 @@ export default function CustomerPortal({
             ) : (
               <div className="mt-8 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
                 {reviews.reviews.map((r) => (
-                  <figure key={r.id} className="flex flex-col rounded-2xl border border-black/8 bg-white p-5 shadow-sm">
+                  <figure
+                    key={r.id}
+                    className={`flex flex-col rounded-2xl border bg-white p-5 shadow-sm ${r.mine ? 'border-[#ff6b16]/40 ring-1 ring-[#ff6b16]/20' : 'border-black/8'}`}
+                  >
                     <div className="flex items-center justify-between gap-2">
                       <div className="text-lg tracking-wider text-[#ff6b16]" aria-label={`${r.rating} out of 5 stars`}>
                         {'★'.repeat(r.rating)}
@@ -1312,8 +1421,30 @@ export default function CustomerPortal({
                       {r.comment ? `“${r.comment}”` : 'Rated without a comment.'}
                     </blockquote>
                     <figcaption className="mt-3 text-xs font-bold text-black/50">
-                      {r.name} · {formatDateTime(r.created_at).split(',')[0]}
+                      {r.mine ? 'You' : r.name} · {formatDateTime(r.created_at).split(',')[0]}
+                      {r.edited && <span className="font-semibold text-black/40"> · Edited</span>}
                     </figcaption>
+                    {r.mine && (
+                      <div className="mt-3 flex gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingReview({ id: r.id, rating: r.rating, comment: r.comment, verified_rental: r.verified_rental });
+                            setShowFeedbackModal(true);
+                          }}
+                          className="rounded-full border border-black/15 px-3 py-1 text-[11px] font-bold transition hover:border-[#ff6b16] hover:text-[#e95608]"
+                        >
+                          ✎ Edit
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => deleteMyReview(r)}
+                          className="rounded-full border border-black/15 px-3 py-1 text-[11px] font-bold text-red-600 transition hover:border-red-300 hover:bg-red-50"
+                        >
+                          🗑 Delete
+                        </button>
+                      </div>
+                    )}
                     {r.reply && (
                       <div className="mt-3 rounded-xl border-l-4 border-[#ff6b16] bg-[#fff4eb] px-3 py-2.5">
                         <div className="text-[11px] font-extrabold uppercase tracking-wider text-[#ff6b16]">
@@ -1468,7 +1599,11 @@ export default function CustomerPortal({
       <LegalModal doc={legalDoc} settings={catalog.settings || {}} onClose={() => setLegalDoc(null)} />
       <FeedbackModal
         open={showFeedbackModal}
-        onClose={() => setShowFeedbackModal(false)}
+        editing={editingReview}
+        onClose={() => {
+          setShowFeedbackModal(false);
+          setEditingReview(null);
+        }}
         onSubmitted={() => loadReviews()}
         onNotify={onNotify}
       />
@@ -1490,9 +1625,12 @@ export default function CustomerPortal({
         </div>
         <div className="mx-auto flex max-w-[1200px] flex-wrap items-center justify-center gap-x-6 gap-y-2 pt-6 text-xs text-white/45 sm:justify-between">
           <span>© {new Date().getFullYear()} HelmetHub · {catalog.settings?.shop_address || 'Zamboanga City'}</span>
-          <span className="flex gap-5">
-            <a href="#faq" className="hover:text-white">FAQ</a>
-            <a href="#location" className="hover:text-white">Location</a>
+          <span className="flex flex-wrap justify-center gap-x-5 gap-y-2">
+            {NAV_SECTIONS.map((s) => (
+              <a key={s.id} href={`#${s.id}`} className="hover:text-white">
+                {s.label}
+              </a>
+            ))}
             <button type="button" onClick={() => setLegalDoc('terms')} className="hover:text-white">Rental Terms</button>
             <button type="button" onClick={() => setLegalDoc('privacy')} className="hover:text-white">Privacy</button>
           </span>
@@ -1929,17 +2067,6 @@ export default function CustomerPortal({
             {myBookings.length === 0 ? (
               <div className="py-12 text-center">
                 <p className="text-sm text-black/55 mb-4">No bookings found for your account yet.</p>
-                {demoOn && (
-                  <button
-                    onClick={() => {
-                      setShowBookingsModal(false);
-                      applyWorkedExample();
-                    }}
-                    className="rounded-xl bg-[#ff6b16] px-5 py-3 text-xs font-extrabold uppercase text-white"
-                  >
-                    Load Worked Example (₱290)
-                  </button>
-                )}
               </div>
             ) : (
               <div className="mt-5 space-y-5">
