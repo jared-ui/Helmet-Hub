@@ -64,7 +64,7 @@ export function PrivacyBody({ s }) {
         explains what we collect and why.
       </p>
       <p>
-        <b>What we collect:</b> your name, email, mobile number, gender, your bookings and payments, the
+        <b>What we collect:</b> your name, email, mobile number, your bookings and payments, the
         GCash reference number you enter, and, if you leave an ID as deposit, the ID type and its last 4
         digits only. We never store a full ID number or a photo of your ID.
       </p>

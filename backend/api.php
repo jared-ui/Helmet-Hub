@@ -658,9 +658,6 @@ try {
                 if ($suffix !== '' && !isValidPersonName($suffix, 15)) {
                     jsonResponse(['error' => 'Suffix can only contain letters and periods (e.g. Jr., III).'], 400);
                 }
-                if ($gender === '') {
-                    jsonResponse(['error' => 'Please select a gender.'], 400);
-                }
                 $miFormatted = $middleInitial !== ''
                     ? rtrim($middleInitial, '.') . '.'
                     : '';

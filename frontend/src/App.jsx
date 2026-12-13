@@ -42,7 +42,6 @@ export default function App() {
   const [authFirstName, setAuthFirstName] = useState('');
   const [authMiddleInitial, setAuthMiddleInitial] = useState('');
   const [authSuffix, setAuthSuffix] = useState('');
-  const [authGender, setAuthGender] = useState('');
   const [authEmail, setAuthEmail] = useState('');
   const [authPhone, setAuthPhone] = useState('');
   const [authPassword, setAuthPassword] = useState('');
@@ -224,11 +223,6 @@ export default function App() {
           setAuthPending(false);
           return;
         }
-        if (!authGender) {
-          setAuthError('Please select your gender.');
-          setAuthPending(false);
-          return;
-        }
         const signupProblem =
           phoneProblem(authPhone) ||
           passwordProblem(authPassword) ||
@@ -251,7 +245,6 @@ export default function App() {
             first_name: authFirstName.trim(),
             middle_initial: authMiddleInitial.trim(),
             suffix: authSuffix.trim(),
-            gender: authGender,
             email: authEmail.trim(),
             phone: authPhone.trim(),
             password: authPassword,
@@ -265,7 +258,6 @@ export default function App() {
         setAuthFirstName('');
         setAuthMiddleInitial('');
         setAuthSuffix('');
-        setAuthGender('');
         setAuthPhone('');
         setAuthPassword('');
         setAuthPassword2('');
@@ -508,34 +500,6 @@ export default function App() {
                       />
                     </label>
                   </div>
-
-                  <label className="block">
-                    <span className="mb-2 block text-xs font-extrabold uppercase tracking-[0.1em] text-white/60">
-                      Gender
-                    </span>
-                    <select
-                      required
-                      value={authGender}
-                      onChange={(e) => setAuthGender(e.target.value)}
-                      className="w-full rounded-xl border border-white/15 bg-black/20 px-4 py-3.5 text-sm text-white outline-none transition focus:border-[#ff6b16] focus:ring-2 focus:ring-[#ff6b16]/20"
-                    >
-                      <option value="" className="bg-[#181b20] text-white/60">
-                        Select gender
-                      </option>
-                      <option value="Male" className="bg-[#181b20] text-white">
-                        Male
-                      </option>
-                      <option value="Female" className="bg-[#181b20] text-white">
-                        Female
-                      </option>
-                      <option value="Other" className="bg-[#181b20] text-white">
-                        Other
-                      </option>
-                      <option value="Prefer not to say" className="bg-[#181b20] text-white">
-                        Prefer not to say
-                      </option>
-                    </select>
-                  </label>
 
                   <label className="block">
                     <span className="mb-2 block text-xs font-extrabold uppercase tracking-[0.1em] text-white/60">
