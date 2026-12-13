@@ -65,7 +65,7 @@ function getFullBooking(PDO $pdo, int $bookingId): ?array {
     // Charges
     $stmtC = $pdo->prepare("
         SELECT c.*, dt.name AS damage_name, dt.code AS damage_code
-        FROM charges c
+        FROM v_charges c
         LEFT JOIN damage_types dt ON dt.id = c.damage_type_id
         WHERE c.booking_id = ?
         ORDER BY c.id ASC
@@ -294,12 +294,13 @@ try {
             $dup->execute([$email, $phone, $me['id']]);
             if ($dup->fetch()) jsonResponse(['error' => 'Another account already uses that email or phone number.'], 409);
             if ($name !== (string)$me['full_name']) {
-                // name changed -> keep first_name / last_name in step with it
-                [$first, $last] = splitFullName($name);
-                $pdo->prepare("UPDATE users SET first_name = ?, last_name = ? WHERE id = ?")->execute([$first, $last, $me['id']]);
+                // name changed -> save its parts (full_name is computed from them by the database)
+                [$first, $mi, $last, $suffix] = splitNameParts($name);
+                $pdo->prepare("UPDATE users SET first_name = ?, middle_initial = ?, last_name = ?, suffix = ? WHERE id = ?")
+                    ->execute([$first, $mi !== '' ? $mi : null, $last, $suffix !== '' ? $suffix : null, $me['id']]);
             }
-            $pdo->prepare("UPDATE users SET full_name = ?, email = ?, phone = ? WHERE id = ?")
-                ->execute([$name, $email, $phone, $me['id']]);
+            $pdo->prepare("UPDATE users SET email = ?, phone = ? WHERE id = ?")
+                ->execute([$email, $phone, $me['id']]);
             $stmt = $pdo->prepare("SELECT id, full_name, last_name, first_name, middle_initial, suffix, gender, email, phone, role, privacy_consent_at, terms_version, terms_accepted_at, is_active, created_at FROM users WHERE id = ?");
             $stmt->execute([$me['id']]);
             jsonResponse(['user' => $stmt->fetch(), 'message' => 'Profile updated.']);
@@ -667,6 +668,9 @@ try {
                 $fullName = implode(' ', $parts);
             } elseif (strlen($fullName) < 2) {
                 jsonResponse(['error' => 'Enter your first name and last name.'], 400);
+            } else {
+                // only a full name was sent: store its parts (full_name is computed from them)
+                [$firstName, $middleInitial, $lastName, $suffix] = splitNameParts($fullName);
             }
 
             if (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
@@ -693,13 +697,12 @@ try {
             $hash = password_hash($password, PASSWORD_DEFAULT);
             $now = date('Y-m-d H:i:s');
             $stmt = $pdo->prepare("
-                INSERT INTO users (full_name, last_name, first_name, middle_initial, suffix, gender, email, phone, password_hash, role, privacy_consent_at, is_active, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'customer', ?, 1, ?)
+                INSERT INTO users (last_name, first_name, middle_initial, suffix, gender, email, phone, password_hash, role, privacy_consent_at, is_active, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'customer', ?, 1, ?)
             ");
             $stmt->execute([
-                $fullName,
-                $lastName !== '' ? $lastName : null,
-                $firstName !== '' ? $firstName : null,
+                $lastName,
+                $firstName,
                 $middleInitial !== '' ? $middleInitial : null,
                 $suffix !== '' ? $suffix : null,
                 $gender !== '' ? $gender : null,
@@ -890,15 +893,16 @@ try {
 
             $stmtIns = $pdo->prepare("
                 INSERT INTO bookings (
-                    booking_no, customer_id, pickup_at, hours, due_at, status,
+                    booking_no, customer_id, pickup_at, hours, status,
                     rental_total, extras_total, fees_total,
                     payment_method, payment_status,
                     deposit_type, deposit_total, id_type, id_last4, deposit_status,
                     notes, created_at
-                ) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, 0.00, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+                ) VALUES (?, ?, ?, ?, 'pending', ?, ?, 0.00, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
             ");
+            // due_at is computed by the database: (picked_up_at, else pickup_at) + hours
             $stmtIns->execute([
-                $bookingNo, $customerId, $pickupAt, $hours, $dueAt,
+                $bookingNo, $customerId, $pickupAt, $hours,
                 $rentalTotal, $extrasTotal,
                 $paymentMethod, $paymentStatus,
                 $depositType, $finalDepositTotal, $idType, $idLast4,
@@ -909,23 +913,23 @@ try {
             $pdo->prepare("UPDATE bookings SET booking_no = ? WHERE id = ?")->execute([$bookingNo, $bookingId]);
 
             $stmtBH = $pdo->prepare("
-                INSERT INTO booking_helmets (booking_id, helmet_type_id, size, hourly_rate, hours, line_total, deposit_amount)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO booking_helmets (booking_id, helmet_type_id, size, hourly_rate, hours, deposit_amount)
+                VALUES (?, ?, ?, ?, ?, ?)
             ");
-            foreach ($helmetLines as $hl) {
+            foreach ($helmetLines as $hl) {   // line_total is computed by the database (hourly_rate * hours)
                 $stmtBH->execute([
                     $bookingId, $hl['helmet_type_id'], $hl['size'],
-                    $hl['hourly_rate'], $hl['hours'], $hl['line_total'], $hl['deposit_amount']
+                    $hl['hourly_rate'], $hl['hours'], $hl['deposit_amount']
                 ]);
             }
 
             $stmtBE = $pdo->prepare("
-                INSERT INTO booking_extras (booking_id, extra_id, qty, unit_price, line_total, returned_qty)
-                VALUES (?, ?, ?, ?, ?, 0)
+                INSERT INTO booking_extras (booking_id, extra_id, qty, unit_price, returned_qty)
+                VALUES (?, ?, ?, ?, 0)
             ");
-            foreach ($extraLines as $el) {
+            foreach ($extraLines as $el) {   // line_total is computed by the database (qty * unit_price)
                 $stmtBE->execute([
-                    $bookingId, $el['extra_id'], $el['qty'], $el['unit_price'], $el['line_total']
+                    $bookingId, $el['extra_id'], $el['qty'], $el['unit_price']
                 ]);
             }
 
@@ -1179,16 +1183,18 @@ try {
             foreach ($b['helmets'] as $bh) {
                 $addLine = (float)$bh['hourly_rate'] * $extraHours;
                 $addedRental += $addLine;
-                $pdo->prepare("UPDATE booking_helmets SET hours = hours + ?, line_total = line_total + ? WHERE id = ?")
-                    ->execute([$extraHours, $addLine, $bh['id']]);
+                // line_total follows automatically (computed column)
+                $pdo->prepare("UPDATE booking_helmets SET hours = hours + ? WHERE id = ?")
+                    ->execute([$extraHours, $bh['id']]);
             }
 
             $newHours = (int)$b['hours'] + $extraHours;
             $newRentalTotal = (float)$b['rental_total'] + $addedRental;
             $now = date('Y-m-d H:i:s');
 
-            $pdo->prepare("UPDATE bookings SET hours = ?, due_at = ?, rental_total = ? WHERE id = ?")
-                ->execute([$newHours, $newDue, $newRentalTotal, $bookingId]);
+            // due_at moves by itself (computed from hours)
+            $pdo->prepare("UPDATE bookings SET hours = ?, rental_total = ? WHERE id = ?")
+                ->execute([$newHours, $newRentalTotal, $bookingId]);
 
             $pdo->prepare("INSERT INTO booking_status_history (booking_id, status, note, changed_by, created_at) VALUES (?, ?, ?, ?, ?)")
                 ->execute([
@@ -1306,8 +1312,7 @@ try {
             $pdo->prepare("
                 UPDATE bookings
                 SET status = 'active',
-                    picked_up_at = ?,
-                    due_at = ?,
+                    picked_up_at = ?,              -- due_at follows: picked_up_at + hours (computed)
                     payment_status = 'paid',
                     deposit_type = ?,
                     deposit_total = ?,
@@ -1317,7 +1322,7 @@ try {
                     handled_by = ?
                 WHERE id = ?
             ")->execute([
-                $now, $dueAt, $depositType, $depositTotal,
+                $now, $depositType, $depositTotal,
                 $idType ?: null, $idLast4 ?: null,
                 $staffId, $bookingId
             ]);
@@ -1368,7 +1373,7 @@ try {
             $returnedAt = date('Y-m-d H:i:s', $returnedTs);
 
             // Clear any existing return charges if re-running
-            $pdo->prepare("DELETE FROM charges WHERE booking_id = ?")->execute([$bookingId]);
+            deleteBookingCharges($pdo, $bookingId);
 
             $settings = getSettings($pdo);
             $graceMins = (int)($settings['grace_minutes'] ?? 15);
@@ -1438,10 +1443,10 @@ try {
                     $totalFees += $feeAmt;
 
                     $pdo->prepare("
-                        INSERT INTO charges (booking_id, booking_helmet_id, charge_type, damage_type_id, qty, amount, note, created_by, created_at)
-                        VALUES (?, ?, 'damage', ?, 1, ?, ?, ?, ?)
+                        INSERT INTO charges (booking_helmet_id, charge_type, damage_type_id, qty, amount, note, created_by, created_at)
+                        VALUES (?, 'damage', ?, 1, ?, ?, ?, ?)
                     ")->execute([
-                        $bookingId, $bhId, $dt ? $dt['id'] : null, $feeAmt,
+                        $bhId, $dt ? $dt['id'] : null, $feeAmt,
                         "{$dt['name']} on {$bh['type_name']} ({$bh['unit_code']})",
                         $staffId, $returnedAt
                     ]);
@@ -1452,10 +1457,10 @@ try {
                     $totalFees += $lostFee;
 
                     $pdo->prepare("
-                        INSERT INTO charges (booking_id, booking_helmet_id, charge_type, qty, amount, note, created_by, created_at)
-                        VALUES (?, ?, 'lost_helmet', 1, ?, ?, ?, ?)
+                        INSERT INTO charges (booking_helmet_id, charge_type, qty, amount, note, created_by, created_at)
+                        VALUES (?, 'lost_helmet', 1, ?, ?, ?, ?)
                     ")->execute([
-                        $bookingId, $bhId, $lostFee,
+                        $bhId, $lostFee,
                         "Lost {$bh['type_name']} helmet ({$bh['unit_code']})",
                         $staffId, $returnedAt
                     ]);
@@ -1495,10 +1500,10 @@ try {
                     $extraFee = $lostQty * (float)$be['lost_damage_fee'];
                     $totalFees += $extraFee;
                     $pdo->prepare("
-                        INSERT INTO charges (booking_id, booking_extra_id, charge_type, qty, amount, note, created_by, created_at)
-                        VALUES (?, ?, 'extra_lost_damaged', ?, ?, ?, ?, ?)
+                        INSERT INTO charges (booking_extra_id, charge_type, qty, amount, note, created_by, created_at)
+                        VALUES (?, 'extra_lost_damaged', ?, ?, ?, ?, ?)
                     ")->execute([
-                        $bookingId, $beId, $lostQty, $extraFee,
+                        $beId, $lostQty, $extraFee,
                         "Lost/damaged extra: {$be['extra_name']} (×{$lostQty})",
                         $staffId, $returnedAt
                     ]);
@@ -1779,11 +1784,11 @@ try {
 
                     $hash = password_hash($pass, PASSWORD_DEFAULT);
                     $now = date('Y-m-d H:i:s');
-                    [$first, $last] = splitFullName($name);
+                    [$first, $mi, $last, $suffix] = splitNameParts($name);
                     $pdo->prepare("
-                        INSERT INTO users (full_name, first_name, last_name, email, phone, password_hash, role, privacy_consent_at, is_active, created_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
-                    ")->execute([$name, $first, $last, $email, $phone, $hash, $uRole, $now, $now]);
+                        INSERT INTO users (first_name, middle_initial, last_name, suffix, email, phone, password_hash, role, privacy_consent_at, is_active, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                    ")->execute([$first, $mi !== '' ? $mi : null, $last, $suffix !== '' ? $suffix : null, $email, $phone, $hash, $uRole, $now, $now]);
                 }
             }
 

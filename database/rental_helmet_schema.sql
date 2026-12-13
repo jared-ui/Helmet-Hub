@@ -11,9 +11,13 @@ USE rental_helmet;
 -- 1. USERS ------------------------------------------------------------
 CREATE TABLE users (
   id                  INT AUTO_INCREMENT PRIMARY KEY,
-  full_name           VARCHAR(150) NOT NULL,
-  last_name           VARCHAR(60)  NULL,
-  first_name          VARCHAR(60)  NULL,
+  -- full_name is COMPUTED from the name parts (strict 3NF: it is never stored twice)
+  full_name           VARCHAR(150) GENERATED ALWAYS AS (TRIM(CONCAT_WS(' ', NULLIF(first_name, ''),
+                        CASE WHEN NULLIF(TRIM(TRAILING '.' FROM middle_initial), '') IS NULL THEN NULL
+                             ELSE CONCAT(TRIM(TRAILING '.' FROM middle_initial), '.') END,
+                        NULLIF(last_name, ''), NULLIF(suffix, '')))) VIRTUAL,
+  last_name           VARCHAR(60)  NOT NULL,
+  first_name          VARCHAR(60)  NOT NULL,
   middle_initial      VARCHAR(10)  NULL,
   suffix              VARCHAR(20)  NULL,
   gender              VARCHAR(30)  NULL,
@@ -128,7 +132,8 @@ CREATE TABLE bookings (
   customer_id      INT NOT NULL,
   pickup_at        DATETIME NOT NULL,
   hours            INT NOT NULL CHECK (hours >= 1),
-  due_at           DATETIME NOT NULL,                       -- pickup_at + hours
+  -- due back: actual pick-up time (or the planned one before pick-up) + hours. COMPUTED (3NF)
+  due_at           DATETIME GENERATED ALWAYS AS (COALESCE(picked_up_at, pickup_at) + INTERVAL hours HOUR) VIRTUAL,
   picked_up_at     DATETIME NULL,
   returned_at      DATETIME NULL,
   status           ENUM('pending','confirmed','active','overdue','returned',
@@ -161,7 +166,7 @@ CREATE TABLE booking_helmets (
   helmet_unit_id  INT NULL,                                 -- assigned at pick-up (QR scan)
   hourly_rate     DECIMAL(10,2) NOT NULL,
   hours           INT NOT NULL,
-  line_total      DECIMAL(10,2) NOT NULL,                   -- hourly_rate * hours
+  line_total      DECIMAL(10,2) GENERATED ALWAYS AS (hourly_rate * hours) VIRTUAL,   -- computed
   deposit_amount  DECIMAL(10,2) NOT NULL,
   FOREIGN KEY (booking_id)     REFERENCES bookings(id) ON DELETE CASCADE,
   FOREIGN KEY (helmet_type_id) REFERENCES helmet_types(id),
@@ -175,7 +180,7 @@ CREATE TABLE booking_extras (
   extra_id      INT NOT NULL,
   qty           INT NOT NULL CHECK (qty > 0),
   unit_price    DECIMAL(10,2) NOT NULL,
-  line_total    DECIMAL(10,2) NOT NULL,
+  line_total    DECIMAL(10,2) GENERATED ALWAYS AS (qty * unit_price) VIRTUAL,       -- computed
   returned_qty  INT NOT NULL DEFAULT 0,
   FOREIGN KEY (booking_id) REFERENCES bookings(id) ON DELETE CASCADE,
   FOREIGN KEY (extra_id)   REFERENCES extras(id)
@@ -196,9 +201,12 @@ CREATE TABLE inspections (
 );
 
 -- 10. CHARGES (every fee, itemized) --------------------------------------
+-- A charge belongs to exactly ONE parent: a helmet line, an extra line, or the whole booking (late fee).
+-- booking_id is only filled for booking-wide charges; for the others it would repeat
+-- booking_helmets.booking_id / booking_extras.booking_id (a transitive dependency). See view v_charges.
 CREATE TABLE charges (
   id                 INT AUTO_INCREMENT PRIMARY KEY,
-  booking_id         INT NOT NULL,
+  booking_id         INT NULL,
   booking_helmet_id  INT NULL,
   booking_extra_id   INT NULL,
   charge_type        ENUM('late','damage','lost_helmet','extra_lost_damaged') NOT NULL,
@@ -208,6 +216,8 @@ CREATE TABLE charges (
   note               VARCHAR(255) NULL,
   created_by         INT NULL,
   created_at         TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT chk_charges_one_parent
+    CHECK ((booking_id IS NOT NULL) + (booking_helmet_id IS NOT NULL) + (booking_extra_id IS NOT NULL) = 1),
   FOREIGN KEY (booking_id)        REFERENCES bookings(id) ON DELETE CASCADE,
   FOREIGN KEY (booking_helmet_id) REFERENCES booking_helmets(id) ON DELETE CASCADE,
   FOREIGN KEY (booking_extra_id)  REFERENCES booking_extras(id) ON DELETE CASCADE,
@@ -353,37 +363,33 @@ JOIN n ON n.i > h.cnt;
 -- Admin login:    admin@gmail.com / admin123
 -- Staff login:    staff@gmail.com / staff123
 -- Customer login: rosa@gmail.com  / password123 (all 5 customers use password123)
-INSERT INTO users (id, full_name, email, phone, password_hash, role, privacy_consent_at) VALUES
-  (1, 'Jared Tuason',      'admin@gmail.com',       '09171111111', '$2y$10$lWuICbBgxUhFPxduU71ihOwpGg6DJ7/UtCm5TMv/HrvDL/Z6Chl6a', 'admin',    NOW()),
-  (2, 'Marco Reyes',       'staff@gmail.com',       '09172222222', '$2y$10$IFsYJ78lpSZG5xqwK.4.Re0Ta.ASbVMYZA9hUf60r0y4KiPeGZdmO', 'staff',    NOW()),
-  (4, 'Rosa Dela Cruz',    'rosa@gmail.com',        '09175555555', '$2y$10$yCB/oZIjvZF36OQRZ54Ps.0YMqK03BC5t7N7CwiGqZhQTAyaxpupC', 'customer', NOW()),
-  (5, 'Carlo Mendoza',     'carlo@example.test',    '09176666666', '$2y$10$yCB/oZIjvZF36OQRZ54Ps.0YMqK03BC5t7N7CwiGqZhQTAyaxpupC', 'customer', NOW()),
-  (6, 'Angela Bautista',   'angela@example.test',   '09177777777', '$2y$10$yCB/oZIjvZF36OQRZ54Ps.0YMqK03BC5t7N7CwiGqZhQTAyaxpupC', 'customer', NOW()),
-  (7, 'Miguel Villanueva', 'miguel@example.test',   '09178888888', '$2y$10$yCB/oZIjvZF36OQRZ54Ps.0YMqK03BC5t7N7CwiGqZhQTAyaxpupC', 'customer', NOW()),
-  (8, 'Patricia Gomez',    'patricia@example.test', '09179999999', '$2y$10$yCB/oZIjvZF36OQRZ54Ps.0YMqK03BC5t7N7CwiGqZhQTAyaxpupC', 'customer', NOW());
-
--- First / last name from full_name ("Rosa Dela Cruz" -> Rosa / Dela Cruz)
-UPDATE users SET first_name = SUBSTRING_INDEX(full_name, ' ', 1),
-                 last_name  = SUBSTRING(full_name, LOCATE(' ', full_name) + 1);
+INSERT INTO users (id, first_name, last_name, email, phone, password_hash, role, privacy_consent_at) VALUES
+  (1, 'Jared', 'Tuason',          'admin@gmail.com',       '09171111111', '$2y$10$lWuICbBgxUhFPxduU71ihOwpGg6DJ7/UtCm5TMv/HrvDL/Z6Chl6a', 'admin',    NOW()),
+  (2, 'Marco', 'Reyes',           'staff@gmail.com',       '09172222222', '$2y$10$IFsYJ78lpSZG5xqwK.4.Re0Ta.ASbVMYZA9hUf60r0y4KiPeGZdmO', 'staff',    NOW()),
+  (4, 'Rosa', 'Dela Cruz',        'rosa@gmail.com',        '09175555555', '$2y$10$yCB/oZIjvZF36OQRZ54Ps.0YMqK03BC5t7N7CwiGqZhQTAyaxpupC', 'customer', NOW()),
+  (5, 'Carlo', 'Mendoza',         'carlo@example.test',    '09176666666', '$2y$10$yCB/oZIjvZF36OQRZ54Ps.0YMqK03BC5t7N7CwiGqZhQTAyaxpupC', 'customer', NOW()),
+  (6, 'Angela', 'Bautista',       'angela@example.test',   '09177777777', '$2y$10$yCB/oZIjvZF36OQRZ54Ps.0YMqK03BC5t7N7CwiGqZhQTAyaxpupC', 'customer', NOW()),
+  (7, 'Miguel', 'Villanueva',     'miguel@example.test',   '09178888888', '$2y$10$yCB/oZIjvZF36OQRZ54Ps.0YMqK03BC5t7N7CwiGqZhQTAyaxpupC', 'customer', NOW()),
+  (8, 'Patricia', 'Gomez',        'patricia@example.test', '09179999999', '$2y$10$yCB/oZIjvZF36OQRZ54Ps.0YMqK03BC5t7N7CwiGqZhQTAyaxpupC', 'customer', NOW());
 
 -- Seed Booking 1: HH-1042 (matches Worked Example in PDF: Full-face M + Half-face L, 3 hrs, Balaclava + Gloves = PHP 290 at current prices)
 INSERT INTO bookings (
-  id, booking_no, customer_id, pickup_at, hours, due_at, status,
+  id, booking_no, customer_id, pickup_at, hours, status,
   rental_total, extras_total, fees_total, payment_method, payment_status,
   deposit_type, deposit_total, deposit_status, handled_by
 ) VALUES (
-  1, 'HH-1042', 4, DATE_ADD(NOW(), INTERVAL 1 HOUR), 3, DATE_ADD(NOW(), INTERVAL 4 HOUR), 'confirmed',
+  1, 'HH-1042', 4, DATE_ADD(NOW(), INTERVAL 1 HOUR), 3, 'confirmed',
   270.00, 20.00, 0.00, 'gcash', 'paid',
   'cash', 1500.00, 'pending', 2
 );
 
-INSERT INTO booking_helmets (id, booking_id, helmet_type_id, size, hourly_rate, hours, line_total, deposit_amount) VALUES
-  (1, 1, 1, 'M', 50.00, 3, 150.00, 1000.00),
-  (2, 1, 2, 'L', 40.00, 3, 120.00,  500.00);
+INSERT INTO booking_helmets (id, booking_id, helmet_type_id, size, hourly_rate, hours, deposit_amount) VALUES
+  (1, 1, 1, 'M', 50.00, 3, 1000.00),
+  (2, 1, 2, 'L', 40.00, 3,  500.00);
 
-INSERT INTO booking_extras (id, booking_id, extra_id, qty, unit_price, line_total, returned_qty) VALUES
-  (1, 1, 1, 1, 10.00, 10.00, 0),
-  (2, 1, 6, 1, 10.00, 10.00, 0);
+INSERT INTO booking_extras (id, booking_id, extra_id, qty, unit_price, returned_qty) VALUES
+  (1, 1, 1, 1, 10.00, 0),
+  (2, 1, 6, 1, 10.00, 0);
 
 INSERT INTO payments (booking_id, purpose, method, amount, reference_no, status, handled_by) VALUES
   (1, 'rental', 'gcash', 290.00, 'GC-908172635', 'confirmed', 2);
@@ -397,20 +403,20 @@ INSERT INTO notifications (user_id, booking_id, title, message, is_read) VALUES
 
 -- Seed Booking 2: HH-1041 (Carlo Mendoza - Active rental currently out)
 INSERT INTO bookings (
-  id, booking_no, customer_id, pickup_at, hours, due_at, picked_up_at, status,
+  id, booking_no, customer_id, pickup_at, hours, picked_up_at, status,
   rental_total, extras_total, fees_total, payment_method, payment_status,
   deposit_type, deposit_total, id_type, id_last4, deposit_status, handled_by
 ) VALUES (
-  2, 'HH-1041', 5, DATE_SUB(NOW(), INTERVAL 1 HOUR), 3, DATE_ADD(NOW(), INTERVAL 2 HOUR), DATE_SUB(NOW(), INTERVAL 1 HOUR), 'active',
+  2, 'HH-1041', 5, DATE_SUB(NOW(), INTERVAL 1 HOUR), 3, DATE_SUB(NOW(), INTERVAL 1 HOUR), 'active',
   150.00, 10.00, 0.00, 'cash', 'paid',
   'id', 0.00, 'PhilSys National ID', '4829', 'held', 2
 );
 
-INSERT INTO booking_helmets (id, booking_id, helmet_type_id, size, helmet_unit_id, hourly_rate, hours, line_total, deposit_amount) VALUES
-  (3, 2, 1, 'L', 5, 50.00, 3, 150.00, 1000.00);
+INSERT INTO booking_helmets (id, booking_id, helmet_type_id, size, helmet_unit_id, hourly_rate, hours, deposit_amount) VALUES
+  (3, 2, 1, 'L', 5, 50.00, 3, 1000.00);
 
-INSERT INTO booking_extras (id, booking_id, extra_id, qty, unit_price, line_total, returned_qty) VALUES
-  (3, 2, 5, 1, 10.00, 10.00, 0);
+INSERT INTO booking_extras (id, booking_id, extra_id, qty, unit_price, returned_qty) VALUES
+  (3, 2, 5, 1, 10.00, 0);
 
 INSERT INTO inspections (booking_helmet_id, stage, result, notes, inspected_by, inspected_at) VALUES
   (3, 'pickup', 'ok', 'Clean visor and shell', 2, DATE_SUB(NOW(), INTERVAL 1 HOUR));
@@ -425,20 +431,20 @@ INSERT INTO booking_status_history (booking_id, status, note, changed_by) VALUES
 
 -- Seed Booking 3: HH-1040 (Angela Bautista - Overdue rental for testing return & late fee calculator)
 INSERT INTO bookings (
-  id, booking_no, customer_id, pickup_at, hours, due_at, picked_up_at, status,
+  id, booking_no, customer_id, pickup_at, hours, picked_up_at, status,
   rental_total, extras_total, fees_total, payment_method, payment_status,
   deposit_type, deposit_total, deposit_status, handled_by
 ) VALUES (
-  3, 'HH-1040', 6, DATE_SUB(NOW(), INTERVAL 4 HOUR), 3, DATE_SUB(NOW(), INTERVAL 1 HOUR), DATE_SUB(NOW(), INTERVAL 4 HOUR), 'overdue',
+  3, 'HH-1040', 6, DATE_SUB(NOW(), INTERVAL 4 HOUR), 3, DATE_SUB(NOW(), INTERVAL 4 HOUR), 'overdue',
   120.00, 10.00, 0.00, 'gcash', 'paid',
   'cash', 500.00, 'held', 2
 );
 
-INSERT INTO booking_helmets (id, booking_id, helmet_type_id, size, helmet_unit_id, hourly_rate, hours, line_total, deposit_amount) VALUES
-  (4, 3, 2, 'M', 9, 40.00, 3, 120.00, 500.00);
+INSERT INTO booking_helmets (id, booking_id, helmet_type_id, size, helmet_unit_id, hourly_rate, hours, deposit_amount) VALUES
+  (4, 3, 2, 'M', 9, 40.00, 3, 500.00);
 
-INSERT INTO booking_extras (id, booking_id, extra_id, qty, unit_price, line_total, returned_qty) VALUES
-  (4, 3, 4, 1, 10.00, 10.00, 0);
+INSERT INTO booking_extras (id, booking_id, extra_id, qty, unit_price, returned_qty) VALUES
+  (4, 3, 4, 1, 10.00, 0);
 
 INSERT INTO inspections (booking_helmet_id, stage, result, notes, inspected_by, inspected_at) VALUES
   (4, 'pickup', 'ok', 'No damage at check-out', 2, DATE_SUB(NOW(), INTERVAL 4 HOUR));
@@ -516,6 +522,15 @@ SELECT DATE(created_at) AS day,
 FROM payments
 WHERE status = 'confirmed'
 GROUP BY DATE(created_at);
+
+-- Every charge with the booking it belongs to (booking-wide, helmet-line or extra-line charges)
+CREATE OR REPLACE VIEW v_charges AS
+SELECT c.id, COALESCE(c.booking_id, bh.booking_id, be.booking_id) AS booking_id,
+       c.booking_helmet_id, c.booking_extra_id, c.charge_type, c.damage_type_id,
+       c.qty, c.amount, c.note, c.created_by, c.created_at
+FROM charges c
+LEFT JOIN booking_helmets bh ON bh.id = c.booking_helmet_id
+LEFT JOIN booking_extras  be ON be.id = c.booking_extra_id;
 
 -- Late / damage / lost charges summary
 CREATE OR REPLACE VIEW v_fees_by_type AS

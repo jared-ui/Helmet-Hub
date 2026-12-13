@@ -81,6 +81,7 @@ function getDB(): PDO {
         fillMissingNameParts($pdo);
         ensureDeleteRules($pdo);
         ensureTermsTables($pdo);
+        ensureStrict3NF($pdo);
         if (is_file($downFlag)) @unlink($downFlag);
         return $pdo;
     } catch (Throwable $e) {
@@ -93,6 +94,19 @@ function getDB(): PDO {
         $sqlitePath = __DIR__ . '/storage/helmet_rental.sqlite';
         if (!is_dir(__DIR__ . '/storage')) {
             mkdir(__DIR__ . '/storage', 0777, true);
+        }
+        // An old fallback file from before strict 3NF (users.full_name stored, not computed) is kept as a
+        // backup and a fresh one is created, because SQLite cannot turn a stored column into a computed one.
+        if (file_exists($sqlitePath) && filesize($sqlitePath) > 0) {
+            $old = new PDO("sqlite:" . $sqlitePath);
+            $hidden = null;
+            foreach ($old->query("PRAGMA table_xinfo(users)")->fetchAll(PDO::FETCH_ASSOC) as $c) {
+                if ($c['name'] === 'full_name') $hidden = (int)$c['hidden'];
+            }
+            $old = null;
+            if ($hidden === 0) {
+                @rename($sqlitePath, __DIR__ . '/storage/helmet_rental.before-3nf-' . date('Ymd-His') . '.sqlite');
+            }
         }
         $needsInit = !file_exists($sqlitePath) || filesize($sqlitePath) === 0;
         $pdo = new PDO("sqlite:" . $sqlitePath, null, null, [
@@ -303,7 +317,9 @@ function deleteAccount(PDO $pdo, array $me, int $uid, string $reason): ?string {
     $bookingsDeleted = (int)$bk->fetchColumn();
     $sub = "SELECT id FROM bookings WHERE customer_id = {$uid}";
     foreach ([
-        "DELETE FROM charges WHERE booking_id IN ({$sub})",
+        "DELETE FROM charges WHERE booking_id IN ({$sub})
+            OR booking_helmet_id IN (SELECT id FROM booking_helmets WHERE booking_id IN ({$sub}))
+            OR booking_extra_id IN (SELECT id FROM booking_extras WHERE booking_id IN ({$sub}))",
         "DELETE FROM inspections WHERE booking_helmet_id IN (SELECT id FROM booking_helmets WHERE booking_id IN ({$sub}))",
         "DELETE FROM payments WHERE booking_id IN ({$sub})",
         "DELETE FROM booking_status_history WHERE booking_id IN ({$sub})",
@@ -350,6 +366,101 @@ function splitFullName(string $full): array {
     if (count($parts) < 2) return [$parts[0] ?? $full, $parts[0] ?? $full];
     $first = array_shift($parts);
     return [$first, implode(' ', $parts)];
+}
+
+/**
+ * Strict 3NF (MySQL / MariaDB). No column may depend on another non-key column, so:
+ *  - users.full_name            is COMPUTED from first_name + middle_initial + last_name + suffix
+ *  - booking_helmets.line_total is COMPUTED as hourly_rate * hours
+ *  - booking_extras.line_total  is COMPUTED as qty * unit_price
+ *  - bookings.due_at            is COMPUTED as (picked_up_at, or pickup_at before pick-up) + hours
+ *  - charges belongs to exactly ONE parent: a helmet line, an extra line, or (booking-wide charges such as the
+ *    late fee) the booking itself. charges.booking_id is only filled for booking-wide charges, because for the
+ *    others it would just repeat booking_helmets.booking_id / booking_extras.booking_id. View v_charges shows the
+ *    booking of every charge.
+ * Computed (GENERATED) columns are worked out by the database, so they can never disagree with their source.
+ */
+const FULL_NAME_EXPR = "TRIM(CONCAT_WS(' ', NULLIF(first_name, ''), CASE WHEN NULLIF(TRIM(TRAILING '.' FROM middle_initial), '') IS NULL THEN NULL ELSE CONCAT(TRIM(TRAILING '.' FROM middle_initial), '.') END, NULLIF(last_name, ''), NULLIF(suffix, '')))";
+
+function ensureStrict3NF(PDO $pdo): void {
+    $gen = [];
+    foreach ($pdo->query("
+        SELECT CONCAT(table_name, '.', column_name) AS k, extra
+        FROM information_schema.columns
+        WHERE table_schema = DATABASE()
+          AND ((table_name = 'users' AND column_name IN ('full_name', 'first_name', 'last_name'))
+            OR (table_name IN ('booking_helmets', 'booking_extras') AND column_name = 'line_total')
+            OR (table_name = 'bookings' AND column_name = 'due_at'))
+    ")->fetchAll() as $r) {
+        $gen[$r['k']] = stripos((string)$r['extra'], 'GENERATED') !== false || stripos((string)$r['extra'], 'VIRTUAL') !== false || stripos((string)$r['extra'], 'PERSISTENT') !== false;
+    }
+    if (!($gen['users.full_name'] ?? true)) {
+        fillMissingNameParts($pdo);   // first / last name must be filled before full_name is worked out from them
+        $pdo->exec("ALTER TABLE users MODIFY first_name VARCHAR(60) NOT NULL, MODIFY last_name VARCHAR(60) NOT NULL");
+        $pdo->exec("ALTER TABLE users DROP COLUMN full_name");
+        $pdo->exec("ALTER TABLE users ADD COLUMN full_name VARCHAR(150) GENERATED ALWAYS AS (" . FULL_NAME_EXPR . ") VIRTUAL AFTER id");
+    }
+    if (!($gen['booking_helmets.line_total'] ?? true)) {
+        $pdo->exec("ALTER TABLE booking_helmets DROP COLUMN line_total");
+        $pdo->exec("ALTER TABLE booking_helmets ADD COLUMN line_total DECIMAL(10,2) GENERATED ALWAYS AS (hourly_rate * hours) VIRTUAL AFTER hours");
+    }
+    if (!($gen['booking_extras.line_total'] ?? true)) {
+        $pdo->exec("ALTER TABLE booking_extras DROP COLUMN line_total");
+        $pdo->exec("ALTER TABLE booking_extras ADD COLUMN line_total DECIMAL(10,2) GENERATED ALWAYS AS (qty * unit_price) VIRTUAL AFTER unit_price");
+    }
+    if (!($gen['bookings.due_at'] ?? true)) {
+        // due back = actual pick-up time (or the planned one before pick-up) + hours
+        $pdo->exec("ALTER TABLE bookings DROP COLUMN due_at");
+        $pdo->exec("ALTER TABLE bookings ADD COLUMN due_at DATETIME GENERATED ALWAYS AS (COALESCE(picked_up_at, pickup_at) + INTERVAL hours HOUR) VIRTUAL AFTER hours");
+    }
+    $hasCheck = (int)$pdo->query("
+        SELECT COUNT(*) FROM information_schema.table_constraints
+        WHERE constraint_schema = DATABASE() AND table_name = 'charges' AND constraint_name = 'chk_charges_one_parent'
+    ")->fetchColumn();
+    if (!$hasCheck) {
+        $pdo->exec("ALTER TABLE charges MODIFY booking_id INT NULL COMMENT 'only for booking-wide charges (late fee); NULL when the charge is for a helmet or extra line'");
+        $pdo->exec("UPDATE charges SET booking_id = NULL WHERE booking_helmet_id IS NOT NULL OR booking_extra_id IS NOT NULL");
+        $pdo->exec("ALTER TABLE charges ADD CONSTRAINT chk_charges_one_parent CHECK ((booking_id IS NOT NULL) + (booking_helmet_id IS NOT NULL) + (booking_extra_id IS NOT NULL) = 1)");
+    }
+    $pdo->exec("
+        CREATE OR REPLACE VIEW v_charges AS
+        SELECT c.id, COALESCE(c.booking_id, bh.booking_id, be.booking_id) AS booking_id,
+               c.booking_helmet_id, c.booking_extra_id, c.charge_type, c.damage_type_id,
+               c.qty, c.amount, c.note, c.created_by, c.created_at
+        FROM charges c
+        LEFT JOIN booking_helmets bh ON bh.id = c.booking_helmet_id
+        LEFT JOIN booking_extras  be ON be.id = c.booking_extra_id
+    ");
+}
+
+/** Delete every charge of a booking: booking-wide ones and the ones on its helmet / extra lines. */
+function deleteBookingCharges(PDO $pdo, int $bookingId): void {
+    $pdo->prepare("
+        DELETE FROM charges
+        WHERE booking_id = ?
+           OR booking_helmet_id IN (SELECT id FROM booking_helmets WHERE booking_id = ?)
+           OR booking_extra_id  IN (SELECT id FROM booking_extras  WHERE booking_id = ?)
+    ")->execute([$bookingId, $bookingId, $bookingId]);
+}
+
+/**
+ * Split a typed full name into its parts (the users table stores only the parts).
+ * "Juan A. Dela Cruz Jr." -> ['Juan', 'A', 'Dela Cruz', 'Jr.']
+ */
+function splitNameParts(string $full): array {
+    $parts = preg_split('/\s+/u', trim($full)) ?: [];
+    $suffix = '';
+    if (count($parts) > 2 && preg_match('/^(jr|sr)\.?$|^(i{1,3}|iv|v)$/i', end($parts))) {
+        $suffix = array_pop($parts);
+    }
+    $first = array_shift($parts) ?? '';
+    $mi = '';
+    if (count($parts) > 1 && preg_match('/^\p{L}{1,2}\.$|^\p{L}$/u', $parts[0])) {
+        $mi = mb_strtoupper(rtrim(array_shift($parts), '.'));
+    }
+    $last = implode(' ', $parts);
+    if ($last === '') $last = $first;
+    return [$first, $mi, $last, $suffix];
 }
 
 /** Any account (owner, staff, older customers) with an empty first / last name gets them from full_name. */
@@ -560,9 +671,14 @@ function initSqliteSchema(PDO $pdo): void {
     $pdo->exec("
         CREATE TABLE users (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
-          full_name TEXT NOT NULL,
-          last_name TEXT NULL,
-          first_name TEXT NULL,
+          -- computed from the name parts (strict 3NF)
+          full_name TEXT GENERATED ALWAYS AS (
+            TRIM(REPLACE(COALESCE(NULLIF(first_name, ''), '') || ' ' ||
+                 COALESCE(NULLIF(RTRIM(middle_initial, '.'), '') || '.', '') || ' ' ||
+                 COALESCE(NULLIF(last_name, ''), '') || ' ' || COALESCE(NULLIF(suffix, ''), ''), '  ', ' '))
+          ) VIRTUAL,
+          last_name TEXT NOT NULL,
+          first_name TEXT NOT NULL,
           middle_initial TEXT NULL,
           suffix TEXT NULL,
           gender TEXT NULL,
@@ -622,8 +738,8 @@ function initSqliteSchema(PDO $pdo): void {
           customer_id INTEGER NOT NULL,
           pickup_at TEXT NOT NULL,
           hours INTEGER NOT NULL,
-          due_at TEXT NOT NULL,
           picked_up_at TEXT NULL,
+          due_at TEXT GENERATED ALWAYS AS (datetime(COALESCE(picked_up_at, pickup_at), '+' || hours || ' hours')) VIRTUAL,
           returned_at TEXT NULL,
           status TEXT NOT NULL DEFAULT 'pending',
           rental_total REAL NOT NULL DEFAULT 0.00,
@@ -653,7 +769,7 @@ function initSqliteSchema(PDO $pdo): void {
           helmet_unit_id INTEGER NULL,
           hourly_rate REAL NOT NULL,
           hours INTEGER NOT NULL,
-          line_total REAL NOT NULL,
+          line_total REAL GENERATED ALWAYS AS (hourly_rate * hours) VIRTUAL,
           deposit_amount REAL NOT NULL,
           FOREIGN KEY (booking_id) REFERENCES bookings(id) ON DELETE CASCADE,
           FOREIGN KEY (helmet_type_id) REFERENCES helmet_types(id),
@@ -666,7 +782,7 @@ function initSqliteSchema(PDO $pdo): void {
           extra_id INTEGER NOT NULL,
           qty INTEGER NOT NULL,
           unit_price REAL NOT NULL,
-          line_total REAL NOT NULL,
+          line_total REAL GENERATED ALWAYS AS (qty * unit_price) VIRTUAL,
           returned_qty INTEGER NOT NULL DEFAULT 0,
           FOREIGN KEY (booking_id) REFERENCES bookings(id) ON DELETE CASCADE,
           FOREIGN KEY (extra_id) REFERENCES extras(id)
@@ -687,7 +803,7 @@ function initSqliteSchema(PDO $pdo): void {
 
         CREATE TABLE charges (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
-          booking_id INTEGER NOT NULL,
+          booking_id INTEGER NULL,          -- only for booking-wide charges (late fee)
           booking_helmet_id INTEGER NULL,
           booking_extra_id INTEGER NULL,
           charge_type TEXT NOT NULL,
@@ -697,12 +813,20 @@ function initSqliteSchema(PDO $pdo): void {
           note TEXT NULL,
           created_by INTEGER NOT NULL,
           created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          CHECK ((booking_id IS NOT NULL) + (booking_helmet_id IS NOT NULL) + (booking_extra_id IS NOT NULL) = 1),
           FOREIGN KEY (booking_id) REFERENCES bookings(id) ON DELETE CASCADE,
-          FOREIGN KEY (booking_helmet_id) REFERENCES booking_helmets(id),
-          FOREIGN KEY (booking_extra_id) REFERENCES booking_extras(id),
+          FOREIGN KEY (booking_helmet_id) REFERENCES booking_helmets(id) ON DELETE CASCADE,
+          FOREIGN KEY (booking_extra_id) REFERENCES booking_extras(id) ON DELETE CASCADE,
           FOREIGN KEY (damage_type_id) REFERENCES damage_types(id),
           FOREIGN KEY (created_by) REFERENCES users(id)
         );
+        CREATE VIEW v_charges AS
+        SELECT c.id, CAST(COALESCE(c.booking_id, bh.booking_id, be.booking_id) AS INTEGER) AS booking_id,  -- CAST: SQLite compares typed
+               c.booking_helmet_id, c.booking_extra_id, c.charge_type, c.damage_type_id,
+               c.qty, c.amount, c.note, c.created_by, c.created_at
+        FROM charges c
+        LEFT JOIN booking_helmets bh ON bh.id = c.booking_helmet_id
+        LEFT JOIN booking_extras  be ON be.id = c.booking_extra_id;
 
         CREATE TABLE payments (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -831,40 +955,40 @@ function initSqliteSchema(PDO $pdo): void {
         }
     }
 
-    $stmtUser = $pdo->prepare("INSERT INTO users (id, full_name, email, phone, password_hash, role, privacy_consent_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
+    // full_name is computed from first_name + last_name
+    $stmtUser = $pdo->prepare("INSERT INTO users (id, first_name, last_name, email, phone, password_hash, role, privacy_consent_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)");
     $users = [
-        [1, 'Jared Tuason',     'admin@gmail.com',      '09171111111', $hashAdmin, 'admin',    $now, $now],
-        [2, 'Marco Reyes',      'staff@gmail.com',      '09172222222', $hashStaff, 'staff',    $now, $now],
-        [4, 'Rosa Dela Cruz',   'rosa@gmail.com',       '09175555555', $hashCust,  'customer', $now, $now],
-        [5, 'Carlo Mendoza',    'carlo@example.test',   '09176666666', $hashCust,  'customer', $now, $now],
-        [6, 'Angela Bautista',  'angela@example.test',  '09177777777', $hashCust,  'customer', $now, $now],
-        [7, 'Miguel Villanueva','miguel@example.test',  '09178888888', $hashCust,  'customer', $now, $now],
-        [8, 'Patricia Gomez',   'patricia@example.test','09179999999', $hashCust,  'customer', $now, $now],
+        [1, 'Jared',    'Tuason',     'admin@gmail.com',      '09171111111', $hashAdmin, 'admin',    $now, $now],
+        [2, 'Marco',    'Reyes',      'staff@gmail.com',      '09172222222', $hashStaff, 'staff',    $now, $now],
+        [4, 'Rosa',     'Dela Cruz',  'rosa@gmail.com',       '09175555555', $hashCust,  'customer', $now, $now],
+        [5, 'Carlo',    'Mendoza',    'carlo@example.test',   '09176666666', $hashCust,  'customer', $now, $now],
+        [6, 'Angela',   'Bautista',   'angela@example.test',  '09177777777', $hashCust,  'customer', $now, $now],
+        [7, 'Miguel',   'Villanueva', 'miguel@example.test',  '09178888888', $hashCust,  'customer', $now, $now],
+        [8, 'Patricia', 'Gomez',      'patricia@example.test','09179999999', $hashCust,  'customer', $now, $now],
     ];
     foreach ($users as $u) {
         $stmtUser->execute($u);
     }
-    fillMissingNameParts($pdo);
 
     // Seed Booking 1: HH-1042 (Rosa Dela Cruz - Worked example in PDF: Full-face M + Half-face L, 3 hrs, Balaclava + Gloves = PHP 290 at current prices, ready for Pick-up)
     $pdo->exec("
         INSERT INTO bookings (
-          id, booking_no, customer_id, pickup_at, hours, due_at, status,
+          id, booking_no, customer_id, pickup_at, hours, status,
           rental_total, extras_total, fees_total, payment_method, payment_status,
           deposit_type, deposit_total, deposit_status, handled_by, created_at
         ) VALUES (
-          1, 'HH-1042', 4, '{$pickup1}', 3, '{$due1}', 'confirmed',
+          1, 'HH-1042', 4, '{$pickup1}', 3, 'confirmed',
           270.00, 20.00, 0.00, 'gcash', 'paid',
           'cash', 1500.00, 'pending', 2, '{$now}'
         );
 
-        INSERT INTO booking_helmets (id, booking_id, helmet_type_id, size, hourly_rate, hours, line_total, deposit_amount) VALUES
-          (1, 1, 1, 'M', 50.00, 3, 150.00, 1000.00),
-          (2, 1, 2, 'L', 40.00, 3, 120.00,  500.00);
+        INSERT INTO booking_helmets (id, booking_id, helmet_type_id, size, hourly_rate, hours, deposit_amount) VALUES
+          (1, 1, 1, 'M', 50.00, 3, 1000.00),
+          (2, 1, 2, 'L', 40.00, 3,  500.00);
 
-        INSERT INTO booking_extras (id, booking_id, extra_id, qty, unit_price, line_total, returned_qty) VALUES
-          (1, 1, 1, 1, 10.00, 10.00, 0),
-          (2, 1, 6, 1, 10.00, 10.00, 0);
+        INSERT INTO booking_extras (id, booking_id, extra_id, qty, unit_price, returned_qty) VALUES
+          (1, 1, 1, 1, 10.00, 0),
+          (2, 1, 6, 1, 10.00, 0);
 
         INSERT INTO payments (booking_id, purpose, method, amount, reference_no, status, handled_by, created_at) VALUES
           (1, 'rental', 'gcash', 290.00, 'GC-908172635', 'confirmed', 2, '{$now}');
@@ -880,20 +1004,20 @@ function initSqliteSchema(PDO $pdo): void {
     // Seed Booking 2: HH-1041 (Carlo Mendoza - Active rental currently out)
     $pdo->exec("
         INSERT INTO bookings (
-          id, booking_no, customer_id, pickup_at, hours, due_at, picked_up_at, status,
+          id, booking_no, customer_id, pickup_at, hours, picked_up_at, status,
           rental_total, extras_total, fees_total, payment_method, payment_status,
           deposit_type, deposit_total, id_type, id_last4, deposit_status, handled_by, created_at
         ) VALUES (
-          2, 'HH-1041', 5, '{$pickup3}', 3, '{$due3}', '{$pickup3}', 'active',
+          2, 'HH-1041', 5, '{$pickup3}', 3, '{$pickup3}', 'active',
           150.00, 10.00, 0.00, 'cash', 'paid',
           'id', 0.00, 'PhilSys National ID', '4829', 'held', 2, '{$pickup3}'
         );
 
-        INSERT INTO booking_helmets (id, booking_id, helmet_type_id, size, helmet_unit_id, hourly_rate, hours, line_total, deposit_amount) VALUES
-          (3, 2, 1, 'L', 5, 50.00, 3, 150.00, 1000.00);
+        INSERT INTO booking_helmets (id, booking_id, helmet_type_id, size, helmet_unit_id, hourly_rate, hours, deposit_amount) VALUES
+          (3, 2, 1, 'L', 5, 50.00, 3, 1000.00);
 
-        INSERT INTO booking_extras (id, booking_id, extra_id, qty, unit_price, line_total, returned_qty) VALUES
-          (3, 2, 5, 1, 10.00, 10.00, 0);
+        INSERT INTO booking_extras (id, booking_id, extra_id, qty, unit_price, returned_qty) VALUES
+          (3, 2, 5, 1, 10.00, 0);
 
         INSERT INTO inspections (booking_helmet_id, stage, result, notes, inspected_by, inspected_at) VALUES
           (3, 'pickup', 'ok', 'Clean visor and shell', 2, '{$pickup3}');
@@ -910,20 +1034,20 @@ function initSqliteSchema(PDO $pdo): void {
     // Seed Booking 3: HH-1040 (Angela Bautista - Overdue rental for testing return & late fee calculator)
     $pdo->exec("
         INSERT INTO bookings (
-          id, booking_no, customer_id, pickup_at, hours, due_at, picked_up_at, status,
+          id, booking_no, customer_id, pickup_at, hours, picked_up_at, status,
           rental_total, extras_total, fees_total, payment_method, payment_status,
           deposit_type, deposit_total, deposit_status, handled_by, created_at
         ) VALUES (
-          3, 'HH-1040', 6, '{$pickup2}', 3, '{$due2}', '{$pickup2}', 'overdue',
+          3, 'HH-1040', 6, '{$pickup2}', 3, '{$pickup2}', 'overdue',
           120.00, 10.00, 0.00, 'gcash', 'paid',
           'cash', 500.00, 'held', 2, '{$pickup2}'
         );
 
-        INSERT INTO booking_helmets (id, booking_id, helmet_type_id, size, helmet_unit_id, hourly_rate, hours, line_total, deposit_amount) VALUES
-          (4, 3, 2, 'M', 9, 40.00, 3, 120.00, 500.00);
+        INSERT INTO booking_helmets (id, booking_id, helmet_type_id, size, helmet_unit_id, hourly_rate, hours, deposit_amount) VALUES
+          (4, 3, 2, 'M', 9, 40.00, 3, 500.00);
 
-        INSERT INTO booking_extras (id, booking_id, extra_id, qty, unit_price, line_total, returned_qty) VALUES
-          (4, 3, 4, 1, 10.00, 10.00, 0);
+        INSERT INTO booking_extras (id, booking_id, extra_id, qty, unit_price, returned_qty) VALUES
+          (4, 3, 4, 1, 10.00, 0);
 
         INSERT INTO inspections (booking_helmet_id, stage, result, notes, inspected_by, inspected_at) VALUES
           (4, 'pickup', 'ok', 'No damage at check-out', 2, '{$pickup2}');
@@ -965,11 +1089,11 @@ function seedDemoFeedback(PDO $pdo): void {
         2 => 'Thanks Miguel! More open-face colors are arriving next month.',
         4 => 'Thank you! That is why we check every helmet with you at pick-up.',
     ];
-    $insB = $pdo->prepare("INSERT INTO bookings (booking_no, customer_id, pickup_at, hours, due_at, picked_up_at, returned_at, status,
+    $insB = $pdo->prepare("INSERT INTO bookings (booking_no, customer_id, pickup_at, hours, picked_up_at, returned_at, status,
         rental_total, extras_total, fees_total, payment_method, payment_status, deposit_type, deposit_total, id_type, id_last4,
-        deposit_status, deposit_refund, handled_by) VALUES (?, ?, ?, ?, ?, ?, ?, 'completed', ?, ?, 0, ?, 'paid', ?, ?, ?, ?, ?, ?, 2)");
-    $insH = $pdo->prepare("INSERT INTO booking_helmets (booking_id, helmet_type_id, size, hourly_rate, hours, line_total, deposit_amount)
-        VALUES (?, ?, ?, ?, ?, ?, ?)");
+        deposit_status, deposit_refund, handled_by) VALUES (?, ?, ?, ?, ?, ?, 'completed', ?, ?, 0, ?, 'paid', ?, ?, ?, ?, ?, ?, 2)");
+    $insH = $pdo->prepare("INSERT INTO booking_helmets (booking_id, helmet_type_id, size, hourly_rate, hours, deposit_amount)
+        VALUES (?, ?, ?, ?, ?, ?)");
     $insF = $pdo->prepare("INSERT INTO feedback (booking_id, customer_id, rating, comment, created_at) VALUES (?, ?, ?, ?, ?)");
     foreach ($demo as $i => [$cid, $daysAgo, $type, $size, $hours, $stars, $comment, $cash]) {
         $pickTs = strtotime("-{$daysAgo} days 10:00");
@@ -978,12 +1102,12 @@ function seedDemoFeedback(PDO $pdo): void {
         $back = date('Y-m-d H:i:s', $pickTs + $hours * 3600 - 600);   // returned 10 minutes early
         $rental = $rates[$type] * $hours;
         $dep = $cash ? $deposits[$type] : 0;
-        $insB->execute(['TMP-' . $i . '-' . uniqid(), $cid, $pick, $hours, $due, $pick, $back, $rental, 0,
+        $insB->execute(['TMP-' . $i . '-' . uniqid(), $cid, $pick, $hours, $pick, $back, $rental, 0,
             $cash ? 'cash' : 'gcash', $cash ? 'cash' : 'id', $dep, $cash ? null : 'PhilSys National ID', $cash ? null : '7310',
             $cash ? 'settled' : 'id_returned', $cash ? $dep : null]);
         $bid = (int)$pdo->lastInsertId();
         $pdo->prepare("UPDATE bookings SET booking_no = ? WHERE id = ?")->execute(['HH-' . (1040 + $bid), $bid]);
-        $insH->execute([$bid, $type, $size, $rates[$type], $hours, $rental, $deposits[$type]]);
+        $insH->execute([$bid, $type, $size, $rates[$type], $hours, $deposits[$type]]);
         $insF->execute([$bid, $cid, $stars, $comment, date('Y-m-d H:i:s', $pickTs + $hours * 3600 + 1800)]);
         if (isset($replies[$i])) {
             // Sample shop reply from staff Marco Reyes

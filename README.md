@@ -124,12 +124,29 @@ More ready-made queries are in **`database/helmet_queries.sql`**. Run them all w
 2. In the left **Schemas** panel, expand `rental_helmet` → **Tables** / **Views**. Right-click a table → **Select Rows** to see the data in a grid.
 3. **File → Open SQL Script** → `database/helmet_queries.sql`, click a query, press **Ctrl+Enter**.
 
-### MySQL Workbench: ER diagram (model)
-1. **Database → Reverse Engineer…** (Ctrl+R) → choose the **Local XAMPP (rental_helmet)** connection → Next.
-2. Tick **rental_helmet** → Next → keep "Import MySQL Table Objects" (and Views) → **Execute** → Finish.
-3. Workbench opens the **EER Diagram**: all 15 tables with their foreign-key lines (users → bookings → booking_helmets → helmet_units, …).
-   Use **Arrange → Auto-Layout** to tidy it, then **File → Save Model As…** → `database/rental_helmet_model.mwb`.
-4. To put it in your paper: **File → Export → Export as PNG / PDF**.
+### MySQL Workbench: EER diagram (model)
+The finished model is in `database/workbench/`:
+- `rental_helmet.mwb`: double-click to open the **EER Diagram** in Workbench (18 tables, 7 views, 28 relationships, crow's foot).
+- `rental_helmet_eer.png` / `rental_helmet_eer.pdf`: the diagram as an image, for the paper or slides.
+
+To rebuild it from the live database yourself: **Database → Reverse Engineer…** (Ctrl+R) → **Local XAMPP (rental_helmet)** →
+tick **rental_helmet** → Execute → Finish, then **Arrange → Auto-Layout**.
+
+### Normalization (3NF)
+- **1NF:** every column holds one value; a booking with 3 helmets is 3 rows in `booking_helmets`, not a list.
+- **2NF:** every table has a single-column primary key (`id`), so nothing depends on part of a key.
+- **3NF:** no column depends on another non-key column. Values that can be worked out are **computed by the database**
+  (GENERATED columns), so they are never stored twice and can never disagree:
+  - `users.full_name` = first_name + middle_initial + last_name + suffix
+  - `users.account_status` = 'active' / 'deactivated' from `is_active`
+  - `booking_helmets.line_total` = hourly_rate × hours, `booking_extras.line_total` = qty × unit_price
+  - `bookings.due_at` = actual pick-up time (or the planned one before pick-up) + hours
+  - `charges` has exactly one parent (CHECK `chk_charges_one_parent`): a helmet line, an extra line, or the booking
+    itself (late fee only). View `v_charges` shows the booking of every charge.
+- **Not violations (on purpose):** `booking_helmets.hourly_rate` / `deposit_amount` are the price **at booking time**, so old
+  receipts don't change when prices change; `deleted_accounts` keeps a name snapshot because the user row is gone.
+  The booking totals (`rental_total`, `fees_total`, `hours`, …) are facts about the booking (they depend on its key, not on
+  another column in the same row), saved so receipts and reports don't recalculate every line each time.
 
 ### Reset to the fresh seed data
 In the terminal: `mysql -u root < database\rental_helmet_schema.sql`
