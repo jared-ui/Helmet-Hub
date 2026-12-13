@@ -223,7 +223,7 @@ export default function CustomerPortal({
   const [paymentMethod, setPaymentMethod] = useState('gcash'); // 'gcash' | 'cash'
   const [gcashRef, setGcashRef] = useState('');
   const [agreeTerms, setAgreeTerms] = useState(false); // customer must tick it themselves
-  const [legalDoc, setLegalDoc] = useState(null); // null | 'terms' | 'privacy'
+  const [legalDoc, setLegalDoc] = useState(null); // null | 'terms' | 'privacy' | 'account'
   const [reviews, setReviews] = useState({ reviews: [], average: null, total: 0 });
   const [openFaq, setOpenFaq] = useState(0);
 
@@ -1493,6 +1493,9 @@ export default function CustomerPortal({
                 <button type="button" onClick={() => setLegalDoc('privacy')} className="text-[#ff6b16] hover:underline">
                   Privacy Notice
                 </button>
+                <button type="button" onClick={() => setLegalDoc('account')} className="text-[#ff6b16] hover:underline">
+                  Account Policy
+                </button>
               </div>
             </div>
             <div className="divide-y divide-black/8 rounded-2xl border border-black/8">
@@ -1633,6 +1636,7 @@ export default function CustomerPortal({
             ))}
             <button type="button" onClick={() => setLegalDoc('terms')} className="hover:text-white">Rental Terms</button>
             <button type="button" onClick={() => setLegalDoc('privacy')} className="hover:text-white">Privacy</button>
+            <button type="button" onClick={() => setLegalDoc('account')} className="hover:text-white">Account Policy</button>
           </span>
         </div>
       </footer>

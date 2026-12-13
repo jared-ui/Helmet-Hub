@@ -79,6 +79,8 @@ function getDB(): PDO {
         ensureFeedbackColumns($pdo);
         ensureAccountStatus($pdo);
         fillMissingNameParts($pdo);
+        ensureDeleteRules($pdo);
+        ensureTermsTables($pdo);
         if (is_file($downFlag)) @unlink($downFlag);
         return $pdo;
     } catch (Throwable $e) {
@@ -105,6 +107,7 @@ function getDB(): PDO {
         ensureUserProfileColumns($pdo);
         ensureFeedbackColumns($pdo);
         ensureAccountStatus($pdo);
+        ensureTermsTables($pdo);
         return $pdo;
     }
 }
@@ -173,6 +176,169 @@ function ensureAccountStatus(PDO $pdo): void {
 }
 
 /**
+ * Deleting an account (MySQL): the database itself decides what happens to the rows that point at it.
+ *  - a customer's own rows (bookings -> helmets, extras, payments, charges, history; feedback; notifications)
+ *    are deleted with them: ON DELETE CASCADE
+ *  - "done by" columns (staff who handled a booking, payment, inspection, reply ...) become NULL,
+ *    so the shop's records stay: ON DELETE SET NULL
+ *  - trigger trg_users_before_delete blocks deleting the Owner or a customer with an unfinished booking,
+ *    and writes every deletion into deleted_accounts (also when deleted directly in phpMyAdmin)
+ */
+function ensureDeleteRules(PDO $pdo): void {
+    if ($pdo->getAttribute(PDO::ATTR_DRIVER_NAME) !== 'mysql') return;
+    $db = $pdo->query("SELECT DATABASE()")->fetchColumn();
+    $rules = [
+        // [table, column, referenced table, ON DELETE rule]
+        ['bookings', 'customer_id', 'users', 'CASCADE'],
+        ['feedback', 'customer_id', 'users', 'CASCADE'],
+        ['notifications', 'user_id', 'users', 'CASCADE'],
+        ['account_status_history', 'user_id', 'users', 'CASCADE'],
+        ['charges', 'booking_helmet_id', 'booking_helmets', 'CASCADE'],
+        ['charges', 'booking_extra_id', 'booking_extras', 'CASCADE'],
+        ['bookings', 'handled_by', 'users', 'SET NULL'],
+        ['payments', 'handled_by', 'users', 'SET NULL'],
+        ['booking_status_history', 'changed_by', 'users', 'SET NULL'],
+        ['charges', 'created_by', 'users', 'SET NULL'],
+        ['inspections', 'inspected_by', 'users', 'SET NULL'],
+        ['feedback', 'replied_by', 'users', 'SET NULL'],
+        ['account_status_history', 'changed_by', 'users', 'SET NULL'],
+        ['users', 'status_changed_by', 'users', 'SET NULL'],
+    ];
+    // all foreign keys of this database in one query: "table.column>ref" => [name, rule]
+    $q = $pdo->prepare("
+        SELECT k.TABLE_NAME, k.COLUMN_NAME, k.REFERENCED_TABLE_NAME, k.CONSTRAINT_NAME, rc.DELETE_RULE
+        FROM information_schema.KEY_COLUMN_USAGE k
+        JOIN information_schema.REFERENTIAL_CONSTRAINTS rc
+          ON rc.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA AND rc.CONSTRAINT_NAME = k.CONSTRAINT_NAME AND rc.TABLE_NAME = k.TABLE_NAME
+        WHERE k.TABLE_SCHEMA = ? AND k.REFERENCED_TABLE_NAME IS NOT NULL
+    ");
+    $q->execute([$db]);
+    $fks = [];
+    foreach ($q->fetchAll() as $r) {
+        $fks["{$r['TABLE_NAME']}.{$r['COLUMN_NAME']}>{$r['REFERENCED_TABLE_NAME']}"] = $r;
+    }
+    foreach ($rules as [$table, $col, $ref, $rule]) {
+        $fk = $fks["{$table}.{$col}>{$ref}"] ?? null;
+        if ($fk && $fk['DELETE_RULE'] === $rule) continue;
+        if ($fk) $pdo->exec("ALTER TABLE `{$table}` DROP FOREIGN KEY `{$fk['CONSTRAINT_NAME']}`");
+        if ($rule === 'SET NULL') {
+            // SET NULL needs a column that can be empty
+            $c = $pdo->query("SHOW COLUMNS FROM `{$table}` LIKE '{$col}'")->fetch();
+            if ($c && $c['Null'] === 'NO') $pdo->exec("ALTER TABLE `{$table}` MODIFY `{$col}` INT NULL");
+        }
+        $pdo->exec("ALTER TABLE `{$table}` ADD CONSTRAINT `fk_{$table}_{$col}` FOREIGN KEY (`{$col}`) REFERENCES `{$ref}`(id) ON DELETE {$rule}");
+    }
+
+    $pdo->exec("
+        CREATE TABLE IF NOT EXISTS deleted_accounts (
+          id                INT AUTO_INCREMENT PRIMARY KEY,
+          user_id           INT NOT NULL,
+          full_name         VARCHAR(150) NOT NULL,
+          role              VARCHAR(20) NOT NULL,
+          bookings_deleted  INT NOT NULL DEFAULT 0,
+          reason            VARCHAR(255) NULL,
+          deleted_by        INT NULL,
+          deleted_at        DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+    ");
+
+    $hasTrigger = $pdo->prepare("SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = ? AND TRIGGER_NAME = 'trg_users_before_delete'");
+    $hasTrigger->execute([$db]);
+    if (!(int)$hasTrigger->fetchColumn()) {
+        // @hh_actor / @hh_delete_reason are set by the app just before it deletes; in phpMyAdmin they are NULL
+        $pdo->exec("
+            CREATE TRIGGER trg_users_before_delete BEFORE DELETE ON users FOR EACH ROW
+            BEGIN
+              IF OLD.role = 'admin' THEN
+                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'The Owner account cannot be deleted.';
+              END IF;
+              IF EXISTS (SELECT 1 FROM bookings WHERE customer_id = OLD.id
+                         AND status IN ('pending', 'confirmed', 'active', 'overdue')) THEN
+                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'This customer has a booking that is not finished yet. Finish or cancel it first.';
+              END IF;
+              INSERT INTO deleted_accounts (user_id, full_name, role, bookings_deleted, reason, deleted_by, deleted_at)
+              VALUES (OLD.id, OLD.full_name, OLD.role,
+                      (SELECT COUNT(*) FROM bookings WHERE customer_id = OLD.id),
+                      @hh_delete_reason, @hh_actor, NOW());
+            END
+        ");
+    }
+}
+
+/**
+ * Owner deletes an account for good. Returns an error message, or null when it worked.
+ * MySQL: one DELETE; the foreign keys + trigger above do the rest.
+ * SQLite fallback: the same steps by hand.
+ */
+function deleteAccount(PDO $pdo, array $me, int $uid, string $reason): ?string {
+    $stmt = $pdo->prepare("SELECT id, role, full_name FROM users WHERE id = ?");
+    $stmt->execute([$uid]);
+    $target = $stmt->fetch();
+    if (!$target) return 'Account not found.';
+    if ((int)$target['id'] === (int)$me['id']) return 'You cannot delete your own account.';
+    if ($target['role'] === 'admin') return 'The Owner account cannot be deleted.';
+    $open = $pdo->prepare("SELECT COUNT(*) FROM bookings WHERE customer_id = ? AND status IN ('pending', 'confirmed', 'active', 'overdue')");
+    $open->execute([$uid]);
+    if ((int)$open->fetchColumn() > 0) return 'This customer has a booking that is not finished yet. Finish or cancel it first.';
+    $reason = trim($reason);
+    if (mb_strlen($reason) > 255) return 'Keep the reason under 255 characters.';
+
+    if ($pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql') {
+        try {
+            $pdo->prepare("SET @hh_actor = ?, @hh_delete_reason = ?")->execute([(int)$me['id'], $reason !== '' ? $reason : null]);
+            $pdo->prepare("DELETE FROM users WHERE id = ?")->execute([$uid]);
+        } catch (PDOException $e) {
+            if (($e->errorInfo[0] ?? '') === '45000') return $e->errorInfo[2] ?? 'This account cannot be deleted.';
+            throw $e;
+        } finally {
+            $pdo->exec("SET @hh_actor = NULL, @hh_delete_reason = NULL");
+        }
+        return null;
+    }
+
+    // SQLite: same result step by step
+    $pdo->beginTransaction();
+    $bk = $pdo->prepare("SELECT COUNT(*) FROM bookings WHERE customer_id = ?");
+    $bk->execute([$uid]);
+    $bookingsDeleted = (int)$bk->fetchColumn();
+    $sub = "SELECT id FROM bookings WHERE customer_id = {$uid}";
+    foreach ([
+        "DELETE FROM charges WHERE booking_id IN ({$sub})",
+        "DELETE FROM inspections WHERE booking_helmet_id IN (SELECT id FROM booking_helmets WHERE booking_id IN ({$sub}))",
+        "DELETE FROM payments WHERE booking_id IN ({$sub})",
+        "DELETE FROM booking_status_history WHERE booking_id IN ({$sub})",
+        "DELETE FROM booking_extras WHERE booking_id IN ({$sub})",
+        "DELETE FROM booking_helmets WHERE booking_id IN ({$sub})",
+        "DELETE FROM feedback WHERE customer_id = {$uid} OR booking_id IN ({$sub})",
+        "DELETE FROM notifications WHERE user_id = {$uid} OR booking_id IN ({$sub})",
+        "DELETE FROM bookings WHERE customer_id = {$uid}",
+        "DELETE FROM account_status_history WHERE user_id = {$uid}",
+        "UPDATE bookings SET handled_by = NULL WHERE handled_by = {$uid}",
+        "UPDATE payments SET handled_by = NULL WHERE handled_by = {$uid}",
+        "UPDATE booking_status_history SET changed_by = NULL WHERE changed_by = {$uid}",
+        "UPDATE charges SET created_by = NULL WHERE created_by = {$uid}",
+        "UPDATE inspections SET inspected_by = NULL WHERE inspected_by = {$uid}",
+        "UPDATE feedback SET replied_by = NULL WHERE replied_by = {$uid}",
+        "UPDATE account_status_history SET changed_by = NULL WHERE changed_by = {$uid}",
+        "UPDATE users SET status_changed_by = NULL WHERE status_changed_by = {$uid}",
+    ] as $sql) {
+        $pdo->exec($sql);
+    }
+    $pdo->exec("
+        CREATE TABLE IF NOT EXISTS deleted_accounts (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, full_name TEXT NOT NULL, role TEXT NOT NULL,
+          bookings_deleted INTEGER NOT NULL DEFAULT 0, reason TEXT NULL, deleted_by INTEGER NULL,
+          deleted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+    ");
+    $pdo->prepare("INSERT INTO deleted_accounts (user_id, full_name, role, bookings_deleted, reason, deleted_by, deleted_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+        ->execute([$uid, $target['full_name'], $target['role'], $bookingsDeleted, $reason !== '' ? $reason : null, (int)$me['id'], date('Y-m-d H:i:s')]);
+    $pdo->prepare("DELETE FROM users WHERE id = ?")->execute([$uid]);
+    $pdo->commit();
+    return null;
+}
+
+/**
  * Split a full name into first name and last name for the users table.
  * "Rosa Dela Cruz" -> ["Rosa", "Dela Cruz"]; a middle initial like "A." is dropped.
  */
@@ -234,7 +400,56 @@ function setAccountStatus(PDO $pdo, array $me, int $uid, bool $active, string $r
     return null;
 }
 
+// Version of the Rental Terms + Privacy Notice + Account Policy. Change it whenever the text changes:
+// everyone (except the Owner) is asked to scroll through and accept the new version on their next visit.
+const TERMS_VERSION = '2026-12-14';
+
+/** Who accepted which version of the terms, when, and from where (terms_acceptances + users.terms_*). */
+function ensureTermsTables(PDO $pdo): void {
+    $sqlite = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'sqlite';
+    $cols = $sqlite
+        ? array_column($pdo->query("PRAGMA table_xinfo(users)")->fetchAll(), 'name')
+        : array_column($pdo->query("SHOW COLUMNS FROM users")->fetchAll(), 'Field');
+    if (!in_array('terms_version', $cols, true)) {
+        $pdo->exec("ALTER TABLE users ADD COLUMN terms_version " . ($sqlite ? 'TEXT NULL' : 'VARCHAR(20) NULL AFTER privacy_consent_at'));
+    }
+    if (!in_array('terms_accepted_at', $cols, true)) {
+        $pdo->exec("ALTER TABLE users ADD COLUMN terms_accepted_at " . ($sqlite ? 'TEXT NULL' : 'DATETIME NULL AFTER terms_version'));
+    }
+    $pdo->exec($sqlite ? "
+        CREATE TABLE IF NOT EXISTS terms_acceptances (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          user_id INTEGER NOT NULL,
+          terms_version TEXT NOT NULL,
+          scrolled_to_end INTEGER NOT NULL DEFAULT 0,
+          ip_address TEXT NULL,
+          user_agent TEXT NULL,
+          accepted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        )" : "
+        CREATE TABLE IF NOT EXISTS terms_acceptances (
+          id               INT AUTO_INCREMENT PRIMARY KEY,
+          user_id          INT NOT NULL,
+          terms_version    VARCHAR(20) NOT NULL,
+          scrolled_to_end  TINYINT(1) NOT NULL DEFAULT 0,
+          ip_address       VARCHAR(45) NULL,
+          user_agent       VARCHAR(255) NULL,
+          accepted_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        )");
+}
+
+/** Save one acceptance: a row in terms_acceptances + the user's latest version on users. */
+function recordTermsAcceptance(PDO $pdo, int $uid, bool $scrolledToEnd): void {
+    $now = date('Y-m-d H:i:s');
+    $pdo->prepare("INSERT INTO terms_acceptances (user_id, terms_version, scrolled_to_end, ip_address, user_agent, accepted_at) VALUES (?, ?, ?, ?, ?, ?)")
+        ->execute([$uid, TERMS_VERSION, $scrolledToEnd ? 1 : 0, $_SERVER['REMOTE_ADDR'] ?? null, substr((string)($_SERVER['HTTP_USER_AGENT'] ?? ''), 0, 255) ?: null, $now]);
+    $pdo->prepare("UPDATE users SET terms_version = ?, terms_accepted_at = ?, privacy_consent_at = COALESCE(privacy_consent_at, ?) WHERE id = ?")
+        ->execute([TERMS_VERSION, $now, $now, $uid]);
+}
+
 const DEACTIVATED_ERROR = 'This account has been deactivated. Please contact HelmetHub staff for help.';
+const DELETED_ERROR = 'This account no longer exists. Please create a new account or contact HelmetHub staff.';
 
 /**
  * Ensure split name and gender columns exist on the users table for existing databases.
@@ -823,7 +1038,7 @@ function currentUser(PDO $pdo): ?array {
     $cached = null;
     $uid = (int)($_SESSION['user_id'] ?? 0);
     if ($uid > 0) {
-        $stmt = $pdo->prepare("SELECT id, full_name, last_name, first_name, middle_initial, suffix, gender, email, phone, role, privacy_consent_at, is_active, created_at FROM users WHERE id = ? AND is_active = 1");
+        $stmt = $pdo->prepare("SELECT id, full_name, last_name, first_name, middle_initial, suffix, gender, email, phone, role, privacy_consent_at, terms_version, terms_accepted_at, is_active, created_at FROM users WHERE id = ? AND is_active = 1");
         $stmt->execute([$uid]);
         $cached = $stmt->fetch() ?: null;
         if (!$cached) {
@@ -832,6 +1047,7 @@ function currentUser(PDO $pdo): ?array {
             $gone->execute([$uid]);
             $row = $gone->fetch();
             $GLOBALS['hh_session_deactivated'] = $row && (int)$row['is_active'] === 0;
+            $GLOBALS['hh_session_deleted'] = !$row;   // the Owner deleted this account
         }
     }
     return $cached;
@@ -841,7 +1057,9 @@ function requireLogin(PDO $pdo): array {
     $u = currentUser($pdo);
     if (!$u) {
         $deact = !empty($GLOBALS['hh_session_deactivated']);
-        jsonResponse(['error' => $deact ? DEACTIVATED_ERROR : 'Please sign in first.', 'deactivated' => $deact], 401);
+        $deleted = !empty($GLOBALS['hh_session_deleted']);
+        $msg = $deact ? DEACTIVATED_ERROR : ($deleted ? DELETED_ERROR : 'Please sign in first.');
+        jsonResponse(['error' => $msg, 'deactivated' => $deact, 'deleted' => $deleted], 401);
     }
     return $u;
 }

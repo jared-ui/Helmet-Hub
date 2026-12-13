@@ -134,13 +134,13 @@ try {
     $viewer = currentUser($pdo);
     if ($viewer && $viewer['role'] === 'admin') {
         $ownerCanView = ['catalog', 'me', 'bookings', 'booking', 'units', 'extras_manage', 'customers', 'public_reviews', 'feedback_manage',
-                         'staff_manage', 'settings_manage', 'dashboard_stats', 'notifications', 'account_status_history'];
+                         'staff_manage', 'settings_manage', 'dashboard_stats', 'notifications', 'account_status_history', 'account_delete_preview', 'deleted_accounts'];
         // sign in/out, mark own notifications read, and update the owner's own profile / password
         $ownerCanPost = ['login', 'logout', 'notifications', 'update_profile', 'change_password'];
         // The Owner can also add new staff accounts
         $ownerAddsStaff = $action === 'staff_manage' && in_array($body['sub_action'] ?? 'create', ['create', 'toggle_active'], true);
         // ...deactivates / reactivates customer and staff accounts
-        $ownerAccounts = $action === 'account_status';
+        $ownerAccounts = in_array($action, ['account_status', 'account_delete'], true);
         // ...and replies to customer feedback
         $ownerReplies = $action === 'feedback_manage' && ($body['sub_action'] ?? '') === 'reply';
         $allowed = $method === 'GET' ? in_array($action, array_merge($ownerCanView, $ownerCanPost), true)
@@ -195,6 +195,7 @@ try {
                 'extras' => $extras,
                 'damage_types' => $damageTypes,
                 'settings' => $settings,
+                'terms_version' => TERMS_VERSION,   // current Terms & Conditions version (scroll-to-accept)
                 'window' => [
                     'pickup_at' => $startStr,
                     'due_at' => $endStr,
@@ -258,7 +259,11 @@ try {
 
         case 'me': {
             $u = currentUser($pdo);
-            jsonResponse(['user' => $u, 'deactivated' => !$u && !empty($GLOBALS['hh_session_deactivated'])]);
+            jsonResponse([
+                'user' => $u,
+                'deactivated' => !$u && !empty($GLOBALS['hh_session_deactivated']),
+                'deleted' => !$u && !empty($GLOBALS['hh_session_deleted']),
+            ]);
             break;
         }
 
@@ -295,7 +300,7 @@ try {
             }
             $pdo->prepare("UPDATE users SET full_name = ?, email = ?, phone = ? WHERE id = ?")
                 ->execute([$name, $email, $phone, $me['id']]);
-            $stmt = $pdo->prepare("SELECT id, full_name, last_name, first_name, middle_initial, suffix, gender, email, phone, role, privacy_consent_at, is_active, created_at FROM users WHERE id = ?");
+            $stmt = $pdo->prepare("SELECT id, full_name, last_name, first_name, middle_initial, suffix, gender, email, phone, role, privacy_consent_at, terms_version, terms_accepted_at, is_active, created_at FROM users WHERE id = ?");
             $stmt->execute([$me['id']]);
             jsonResponse(['user' => $stmt->fetch(), 'message' => 'Profile updated.']);
             break;
@@ -410,6 +415,58 @@ try {
             ");
             $hist->execute([$uid]);
             jsonResponse(['message' => $active ? 'Account reactivated.' : 'Account deactivated.', 'last' => $hist->fetch()]);
+            break;
+        }
+
+        // What deleting this account would remove (shown in the Owner's confirm pop-up)
+        case 'account_delete_preview': {
+            requireRole($pdo, ['admin']);
+            $uid = (int)($_GET['user_id'] ?? 0);
+            $one = function (string $sql) use ($pdo, $uid) {
+                $s = $pdo->prepare($sql);
+                $s->execute([$uid]);
+                return $s->fetchColumn();
+            };
+            jsonResponse([
+                'bookings' => (int)$one("SELECT COUNT(*) FROM bookings WHERE customer_id = ?"),
+                'open_bookings' => (int)$one("SELECT COUNT(*) FROM bookings WHERE customer_id = ? AND status IN ('pending', 'confirmed', 'active', 'overdue')"),
+                'payments' => (int)$one("SELECT COUNT(*) FROM payments p JOIN bookings b ON b.id = p.booking_id WHERE b.customer_id = ?"),
+                'paid_total' => (float)$one("SELECT COALESCE(SUM(p.amount), 0) FROM payments p JOIN bookings b ON b.id = p.booking_id WHERE b.customer_id = ? AND p.status = 'confirmed' AND p.purpose IN ('rental', 'fee')"),
+                'feedback' => (int)$one("SELECT COUNT(*) FROM feedback WHERE customer_id = ?"),
+                'handled' => (int)$one("SELECT COUNT(*) FROM bookings WHERE handled_by = ?"),
+            ]);
+            break;
+        }
+
+        // Owner deletes an account for good (row removed from users; see deleteAccount() in config.php)
+        case 'account_delete': {
+            $me = requireRole($pdo, ['admin']);
+            if ($method !== 'POST') jsonResponse(['error' => 'Use POST.'], 405);
+            $uid = (int)($body['user_id'] ?? 0);
+            $chk = $pdo->prepare("SELECT email FROM users WHERE id = ?");
+            $chk->execute([$uid]);
+            $email = $chk->fetchColumn();
+            if ($email === false) jsonResponse(['error' => 'Account not found.'], 404);
+            if (strtolower(trim((string)($body['confirm_email'] ?? ''))) !== strtolower((string)$email)) {
+                jsonResponse(['error' => 'Type the account\'s email exactly to confirm.'], 400);
+            }
+            if ($err = deleteAccount($pdo, $me, $uid, (string)($body['reason'] ?? ''))) {
+                jsonResponse(['error' => $err], 400);
+            }
+            jsonResponse(['message' => 'Account deleted.']);
+            break;
+        }
+
+        // Deleted accounts log (who, when, by whom)
+        case 'deleted_accounts': {
+            requireRole($pdo, ['staff', 'admin']);
+            $rows = $pdo->query("
+                SELECT d.id, d.user_id, d.full_name, d.role, d.bookings_deleted, d.reason, d.deleted_at,
+                       a.full_name AS deleted_by_name
+                FROM deleted_accounts d LEFT JOIN users a ON a.id = d.deleted_by
+                ORDER BY d.id DESC LIMIT 100
+            ")->fetchAll();
+            jsonResponse(['deleted' => $rows]);
             break;
         }
 
@@ -558,6 +615,20 @@ try {
             break;
         }
 
+        // The user scrolled through the current Terms & Conditions and pressed Accept
+        case 'accept_terms': {
+            $me = requireLogin($pdo);
+            if ($method !== 'POST') jsonResponse(['error' => 'Use POST.'], 405);
+            if (($body['terms_version'] ?? '') !== TERMS_VERSION) {
+                jsonResponse(['error' => 'The terms were updated. Please read the latest version.', 'terms_version' => TERMS_VERSION], 409);
+            }
+            recordTermsAcceptance($pdo, (int)$me['id'], !empty($body['scrolled_to_end']));
+            $u = $pdo->prepare("SELECT id, full_name, last_name, first_name, middle_initial, suffix, gender, email, phone, role, privacy_consent_at, terms_version, terms_accepted_at, is_active, created_at FROM users WHERE id = ?");
+            $u->execute([(int)$me['id']]);
+            jsonResponse(['user' => $u->fetch(), 'message' => 'Thanks for accepting the terms.']);
+            break;
+        }
+
         case 'register': {
             $lastName = trim($body['last_name'] ?? '');
             $firstName = trim($body['first_name'] ?? '');
@@ -614,6 +685,11 @@ try {
                 jsonResponse(['error' => 'An account with that email or phone number already exists.'], 400);
             }
 
+            // Must have scrolled through and accepted the current Terms & Conditions
+            if (($body['terms_version'] ?? '') !== TERMS_VERSION) {
+                jsonResponse(['error' => 'Please read and accept the Terms & Conditions to create an account.', 'terms_version' => TERMS_VERSION], 400);
+            }
+
             $hash = password_hash($password, PASSWORD_DEFAULT);
             $now = date('Y-m-d H:i:s');
             $stmt = $pdo->prepare("
@@ -634,8 +710,9 @@ try {
                 $now,
             ]);
             $id = (int)$pdo->lastInsertId();
+            recordTermsAcceptance($pdo, $id, !empty($body['scrolled_to_end']));
 
-            $stmtU = $pdo->prepare("SELECT id, full_name, last_name, first_name, middle_initial, suffix, gender, email, phone, role, privacy_consent_at, is_active, created_at FROM users WHERE id = ?");
+            $stmtU = $pdo->prepare("SELECT id, full_name, last_name, first_name, middle_initial, suffix, gender, email, phone, role, privacy_consent_at, terms_version, terms_accepted_at, is_active, created_at FROM users WHERE id = ?");
             $stmtU->execute([$id]);
             session_regenerate_id(true);
             $_SESSION['user_id'] = $id;            // signed in right after sign-up

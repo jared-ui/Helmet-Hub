@@ -5,9 +5,10 @@ import React from 'react';
 export const LEGAL_TITLES = {
   terms: 'Rental Terms',
   privacy: 'Privacy Notice',
+  account: 'Account Policy',
 };
 
-function TermsBody({ s }) {
+export function TermsBody({ s }) {
   const late = s.late_fee_per_hour || 50;
   const grace = s.grace_minutes || 15;
   const noShow = s.no_show_minutes || 30;
@@ -47,11 +48,15 @@ function TermsBody({ s }) {
         <b>Safety.</b> Wear the helmet properly with the strap fastened. Do not lend the helmet to anyone
         outside your booking.
       </li>
+      <li>
+        <b>Your account.</b> Unpaid fees, an unreturned helmet or repeated no-shows can get your account
+        deactivated. See the Account Policy for the full rules.
+      </li>
     </ol>
   );
 }
 
-function PrivacyBody({ s }) {
+export function PrivacyBody({ s }) {
   return (
     <div className="space-y-3">
       <p>
@@ -76,6 +81,12 @@ function PrivacyBody({ s }) {
         locked for 15 minutes after 5 wrong passwords.
       </p>
       <p>
+        <b>How long we keep it:</b> while your account exists, so your receipts and the shop&apos;s sales
+        records stay correct. If your account is deactivated, your records are kept. If your account is
+        deleted, your profile, bookings, payments and reviews are removed for good; only a short log
+        (name, role and date of deletion) is kept so the shop knows the account was closed.
+      </p>
+      <p>
         <b>Your rights:</b> you can view and update your profile in your account at any time, and you can
         ask us to correct or delete your information by visiting the shop
         {s.shop_phone ? ` or calling ${s.shop_phone}` : ''}.
@@ -84,11 +95,106 @@ function PrivacyBody({ s }) {
   );
 }
 
+function Section({ title, children }) {
+  return (
+    <section>
+      <h3 className="mb-1.5 text-[13px] font-extrabold uppercase tracking-[0.08em] text-[#171815]">{title}</h3>
+      {children}
+    </section>
+  );
+}
+
+export function AccountBody({ s }) {
+  const noShow = s.no_show_minutes || 30;
+  const where = `by visiting the shop${s.shop_phone ? ` or calling ${s.shop_phone}` : ''}`;
+  return (
+    <div className="space-y-5">
+      <p>
+        This policy explains how HelmetHub accounts are created, protected, deactivated and deleted. It
+        applies to customer and staff accounts.
+      </p>
+
+      <Section title="1. Creating an account">
+        <ul className="list-disc space-y-1.5 pl-5">
+          <li>One account per person, using your real name.</li>
+          <li>Your email and your 11-digit mobile number (09XXXXXXXXX) can only be used by one account.</li>
+          <li>You must agree to the Rental Terms, the Privacy Notice and this policy when you sign up.</li>
+        </ul>
+      </Section>
+
+      <Section title="2. Keeping your account safe">
+        <ul className="list-disc space-y-1.5 pl-5">
+          <li>
+            Passwords need at least 8 characters with an uppercase letter, a lowercase letter, a number and a
+            symbol. Do not share your password.
+          </li>
+          <li>After 5 wrong passwords in a row, sign-in is locked for 15 minutes.</li>
+          <li>
+            Forgot your password? Staff give you a one-time reset code after checking a valid ID at the shop.
+          </li>
+        </ul>
+      </Section>
+
+      <Section title="3. Deactivation (account blocked)">
+        <p>The shop owner may deactivate an account for any of these reasons:</p>
+        <ul className="mt-1.5 list-disc space-y-1.5 pl-5">
+          <li>a helmet or extra that was not returned, or fees that were not paid;</li>
+          <li>repeated no-shows (not arriving within {noShow} minutes of the pick-up time);</li>
+          <li>fake or someone else&apos;s information;</li>
+          <li>rude, offensive or abusive behavior, including in reviews;</li>
+          <li>for staff: leaving the shop or misusing the staff console.</li>
+        </ul>
+        <p className="mt-2">
+          <b>What happens:</b> you are signed out right away and cannot sign in. Your bookings, payments and
+          reviews are <b>kept</b>. The reason, the date and who made the change are recorded. A customer with a
+          helmet still out is not deactivated until the helmet is returned.
+        </p>
+        <p className="mt-2">
+          <b>Getting it back:</b> contact the shop {where}. Once the issue is settled, the owner reactivates the
+          account and you sign in with your old password.
+        </p>
+      </Section>
+
+      <Section title="4. Deleting an account (removed for good)">
+        <ul className="list-disc space-y-1.5 pl-5">
+          <li>
+            You can ask for your account to be deleted {where}. Bring a valid ID so we know it is really you.
+          </li>
+          <li>The owner may also delete fake, duplicate or test accounts.</li>
+          <li>
+            An account cannot be deleted while it has a booking that is pending, confirmed or still out. Please
+            return the helmets and settle any fees first.
+          </li>
+          <li>
+            Deleting removes your profile, bookings, payments, reviews and notifications <b>for good</b>. It
+            cannot be undone. If you only want to stop using HelmetHub for a while, ask for deactivation instead.
+          </li>
+          <li>
+            A short log of the deletion (name, role, date and who deleted it) is kept for the shop&apos;s
+            records.
+          </li>
+          <li>
+            When a staff account is deleted, the bookings and payments that person handled are kept; they simply
+            no longer show who handled them.
+          </li>
+        </ul>
+      </Section>
+
+      <Section title="5. Who decides">
+        <p>
+          Only the shop owner can deactivate, reactivate or delete accounts. The owner account itself cannot be
+          deactivated or deleted. Staff can view an account&apos;s status history but cannot change it.
+        </p>
+      </Section>
+    </div>
+  );
+}
+
 export default function LegalModal({ doc, settings = {}, onClose }) {
   if (!doc) return null;
   return (
     <div
-      className="fixed inset-0 z-[60] grid place-items-center bg-black/60 p-4 backdrop-blur-sm"
+      className="fixed inset-0 z-[70] grid place-items-center bg-black/60 p-4 backdrop-blur-sm"
       onMouseDown={onClose}
     >
       <div
@@ -113,7 +219,13 @@ export default function LegalModal({ doc, settings = {}, onClose }) {
           </button>
         </div>
         <div className="text-sm leading-6 text-black/70">
-          {doc === 'terms' ? <TermsBody s={settings} /> : <PrivacyBody s={settings} />}
+          {doc === 'terms' ? (
+            <TermsBody s={settings} />
+          ) : doc === 'account' ? (
+            <AccountBody s={settings} />
+          ) : (
+            <PrivacyBody s={settings} />
+          )}
         </div>
         <button
           type="button"

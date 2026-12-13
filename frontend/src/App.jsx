@@ -9,6 +9,7 @@ import { printReceipt } from './components/receipt';
 import FeedbackModal from './components/FeedbackModal';
 import ThemeToggle from './components/ThemeToggle';
 import PasswordInput from './components/PasswordInput';
+import TermsGate from './components/TermsGate';
 import { PHONE_HINT, cleanPhone, phoneProblem, passwordProblem, cleanName, cleanMiddleInitial } from './validators';
 
 export default function App() {
@@ -54,8 +55,12 @@ export default function App() {
 
   // Shop settings (address, phone, fees) for the Terms / Privacy text and receipts
   const [shopSettings, setShopSettings] = useState({});
-  const [legalDoc, setLegalDoc] = useState(null); // null | "terms" | "privacy"
+  const [legalDoc, setLegalDoc] = useState(null); // null | "terms" | "privacy" | "account"
   const [agreeSignup, setAgreeSignup] = useState(false);
+  // Scroll-to-accept Terms & Conditions
+  const [termsVersion, setTermsVersion] = useState(null); // current version from the server
+  const [showSignupTerms, setShowSignupTerms] = useState(false);
+  const [termsBusy, setTermsBusy] = useState(false);
 
   // Forgot password (reset code from staff)
   const [resetEmail, setResetEmail] = useState("");
@@ -71,7 +76,10 @@ export default function App() {
 
   useEffect(() => {
     apiRequest("catalog")
-      .then((c) => setShopSettings(c.settings || {}))
+      .then((c) => {
+        setShopSettings(c.settings || {});
+        setTermsVersion(c.terms_version || null);
+      })
       .catch(() => {});
   }, []);
 
@@ -113,6 +121,7 @@ export default function App() {
       apiRequest('me')
         .then((res) => {
           if (res.deactivated) kickedOut('This account has been deactivated. Please contact HelmetHub staff for help.');
+          else if (res.deleted) kickedOut('This account no longer exists. Please create a new account or contact HelmetHub staff.');
         })
         .catch(() => {});
     const timer = setInterval(check, 20000);
@@ -128,8 +137,12 @@ export default function App() {
     apiRequest('me')
       .then((res) => {
         const serverUser = res.user || null;
-        if (res.deactivated) {
-          kickedOut('This account has been deactivated. Please contact HelmetHub staff for help.');
+        if (res.deactivated || res.deleted) {
+          kickedOut(
+            res.deactivated
+              ? 'This account has been deactivated. Please contact HelmetHub staff for help.'
+              : 'This account no longer exists. Please create a new account or contact HelmetHub staff.'
+          );
           return;
         }
         saveSessionUser(serverUser);
@@ -226,7 +239,8 @@ export default function App() {
           return;
         }
         if (!agreeSignup) {
-          setAuthError('Please agree to the Rental Terms and Privacy Notice.');
+          setAuthError('Please read and accept the Terms & Conditions first.');
+          setShowSignupTerms(true);
           setAuthPending(false);
           return;
         }
@@ -241,6 +255,8 @@ export default function App() {
             email: authEmail.trim(),
             phone: authPhone.trim(),
             password: authPassword,
+            terms_version: termsVersion,
+            scrolled_to_end: agreeSignup,
           },
         });
         const newUser = res.user;
@@ -325,6 +341,53 @@ export default function App() {
   // 1. LOGIN & SIGNUP FULL-PAGE SCREEN (Exact Figma Make (Copy) (2).make UI)
   // =====================================================================
   // Pop-up message (toast), shown on every page: sign-in, account, staff console and the shop
+  // Signed-in customer or staff who has not accepted the current terms yet (the Owner writes them)
+  const mustAcceptTerms =
+    Boolean(user && termsVersion && user.role !== 'admin' && user.terms_version !== termsVersion);
+  const acceptUpdatedTerms = async () => {
+    setTermsBusy(true);
+    try {
+      const res = await apiRequest('accept_terms', {
+        method: 'POST',
+        body: { terms_version: termsVersion, scrolled_to_end: true },
+      });
+      saveSessionUser({ ...user, ...res.user });
+      showToast('Thanks! You accepted the updated Terms & Conditions.', 'success');
+    } catch (err) {
+      showToast(err.message, 'error');
+    } finally {
+      setTermsBusy(false);
+    }
+  };
+  const termsGateView = (
+    <>
+      <TermsGate
+        open={showSignupTerms}
+        mode="signup"
+        version={termsVersion}
+        settings={shopSettings}
+        onAccept={() => {
+          setAgreeSignup(true);
+          setShowSignupTerms(false);
+          setAuthError('');
+        }}
+        onDecline={() => {
+          setAgreeSignup(false);
+          setShowSignupTerms(false);
+        }}
+      />
+      <TermsGate
+        open={mustAcceptTerms && !showSignupTerms}
+        mode="update"
+        version={termsVersion}
+        settings={shopSettings}
+        busy={termsBusy}
+        onAccept={acceptUpdatedTerms}
+        onDecline={handleLogout}
+      />
+    </>
+  );
+
   const toastView = toast && (
     <div
       role="status"
@@ -348,7 +411,7 @@ export default function App() {
     const isSignup = route === 'signup';
     return (
       <main className="auth-shell">
-        {toastView}
+        {toastView}{termsGateView}
         <div className="auth-grid" aria-hidden="true" />
         <div className="relative z-10 w-full max-w-md">
           <button
@@ -564,25 +627,42 @@ export default function App() {
               )}
 
               {isSignup && (
-                <label className="flex items-start gap-2.5 text-xs leading-5 text-white/65">
-                  <input
-                    type="checkbox"
-                    checked={agreeSignup}
-                    onChange={(e) => setAgreeSignup(e.target.checked)}
-                    className="mt-0.5 size-4 accent-[#ff6b16]"
-                  />
-                  <span>
-                    I agree to the{' '}
-                    <button type="button" onClick={() => setLegalDoc('terms')} className="font-bold text-[#ff7a2b] underline">
-                      Rental Terms
-                    </button>{' '}
-                    and the{' '}
-                    <button type="button" onClick={() => setLegalDoc('privacy')} className="font-bold text-[#ff7a2b] underline">
-                      Privacy Notice
-                    </button>
-                    .
+                <div
+                  className={`flex items-start gap-3 rounded-xl border px-3.5 py-3 text-xs leading-5 ${
+                    agreeSignup ? 'border-emerald-400/30 bg-emerald-400/10 text-emerald-100' : 'border-white/15 bg-white/5 text-white/65'
+                  }`}
+                >
+                  <span
+                    aria-hidden="true"
+                    className={`mt-0.5 grid size-5 shrink-0 place-items-center rounded-md border text-[11px] font-black ${
+                      agreeSignup ? 'border-emerald-400 bg-emerald-500 text-white' : 'border-white/30'
+                    }`}
+                  >
+                    {agreeSignup ? '✓' : ''}
                   </span>
-                </label>
+                  <span className="flex-1">
+                    {agreeSignup ? (
+                      <>
+                        You read and accepted the <b>Terms &amp; Conditions</b> (Rental Terms, Privacy Notice and Account
+                        Policy).{' '}
+                        <button type="button" onClick={() => setShowSignupTerms(true)} className="font-bold text-[#ff7a2b] underline">
+                          Read again
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        To create an account, read and accept our Terms &amp; Conditions.
+                        <button
+                          type="button"
+                          onClick={() => setShowSignupTerms(true)}
+                          className="mt-2 block w-full rounded-lg border border-[#ff7a2b]/60 px-3 py-2 text-center text-[13px] font-extrabold text-[#ff7a2b] transition hover:bg-[#ff7a2b] hover:text-white"
+                        >
+                          Read &amp; accept the Terms &amp; Conditions
+                        </button>
+                      </>
+                    )}
+                  </span>
+                </div>
               )}
 
               {authError && (
@@ -642,7 +722,7 @@ export default function App() {
     const labelCls = 'mb-2 block text-xs font-extrabold uppercase tracking-[0.1em] text-white/60';
     return (
       <main className="auth-shell">
-        {toastView}
+        {toastView}{termsGateView}
         <div className="auth-grid" aria-hidden="true" />
         <div className="relative z-10 w-full max-w-md">
           <button
@@ -749,7 +829,7 @@ export default function App() {
           onSubmitted={loadMyFeedback}
           onNotify={showToast}
         />
-        {toastView}
+        {toastView}{termsGateView}
         <div className="mx-auto max-w-6xl space-y-8">
           <div className="flex items-center justify-between">
             <button
@@ -1098,6 +1178,8 @@ export default function App() {
                 <button type="button" onClick={() => setLegalDoc('terms')} className="font-semibold hover:text-[#ff6b16]">Rental Terms</button>
                 {' · '}
                 <button type="button" onClick={() => setLegalDoc('privacy')} className="font-semibold hover:text-[#ff6b16]">Privacy Notice</button>
+                {' · '}
+                <button type="button" onClick={() => setLegalDoc('account')} className="font-semibold hover:text-[#ff6b16]">Account Policy</button>
               </p>
             </aside>
           </div>
@@ -1140,7 +1222,7 @@ export default function App() {
           </div>
         </header>
 
-        {toastView}
+        {toastView}{termsGateView}
 
         <div className="flex-1">
           <StaffAdminPortal user={user} onNotify={showToast} />
@@ -1154,7 +1236,7 @@ export default function App() {
   // =====================================================================
   return (
     <div className="min-h-screen flex flex-col bg-[#f4f3ef] text-[#171815]">
-      {toastView}
+      {toastView}{termsGateView}
 
       <CustomerPortal
         user={user?.role === 'customer' ? user : null}

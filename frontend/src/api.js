@@ -24,7 +24,7 @@ export async function apiRequest(action, { method = 'GET', params = {}, body = n
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     // The Owner deactivated this account while it was signed in: tell the app to sign it out
-    if (data.deactivated && action !== 'login') {
+    if ((data.deactivated || data.deleted) && action !== 'login') {
       window.dispatchEvent(new CustomEvent('helmethub-deactivated', { detail: data.error }));
     }
     const err = new Error(data.error || `Request failed (${res.status})`);

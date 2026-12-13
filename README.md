@@ -152,6 +152,7 @@ In the terminal: `mysql -u root < database\rental_helmet_schema.sql`
 - [x] **Every helmet is back before closing**: the pick-up time plus each helmet's hours must end by the shop's closing time (checked on the helmet card, at checkout, on the server, and when extending).
 - [x] **Stale bookings expire by themselves**: a Confirmed booking not picked up within the no-show time (default 30 min) becomes **No-show**; a Pending one becomes **Cancelled**. Their helmets are released and the customer is notified.
 - [x] **Owner deactivates / reactivates accounts**: Customers and Staff Accounts pages. Saved in `users.is_active` (+ readable `users.account_status` = active / deactivated, `status_changed_at`, `status_changed_by`, `status_reason`) and logged in `account_status_history`. A deactivated account cannot sign in and an open session is signed out.
+- [x] **Owner deletes an account for good**: trash button on Customers / Staff Accounts (type the email to confirm). The database does the work, so deleting in phpMyAdmin behaves the same: a customer's bookings, payments, charges, feedback and notifications go with them (`ON DELETE CASCADE`); a staff member's handled bookings, payments and inspections stay with `handled_by` / `changed_by` set to NULL (`ON DELETE SET NULL`). Trigger `trg_users_before_delete` blocks deleting the Owner or a customer with an unfinished booking and logs every deletion in `deleted_accounts` (`deleted_by` NULL = deleted directly in phpMyAdmin).
 
 ---
 

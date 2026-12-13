@@ -22,6 +22,8 @@ CREATE TABLE users (
   password_hash       VARCHAR(255) NOT NULL,
   role                ENUM('admin','staff','customer') NOT NULL DEFAULT 'customer',
   privacy_consent_at  DATETIME NULL,
+  terms_version       VARCHAR(20) NULL,                     -- latest Terms & Conditions version accepted
+  terms_accepted_at   DATETIME NULL,                        -- when it was accepted
   is_active           TINYINT(1) NOT NULL DEFAULT 1,           -- 1 = can sign in, 0 = deactivated by the Owner
   account_status      VARCHAR(12) AS (IF(is_active = 1, 'active', 'deactivated')) VIRTUAL,  -- readable status, always matches is_active
   status_changed_at   DATETIME NULL,                        -- last deactivation / reactivation
@@ -31,7 +33,8 @@ CREATE TABLE users (
   locked_until        DATETIME NULL,                        -- sign-in locked after 5 wrong passwords
   reset_code_hash     VARCHAR(255) NULL,                    -- one-time reset code from staff (hashed)
   reset_expires       DATETIME NULL,
-  created_at          TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+  created_at          TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  FOREIGN KEY (status_changed_by) REFERENCES users(id) ON DELETE SET NULL
 );
 
 -- 1b. ACCOUNT STATUS HISTORY: every deactivation and reactivation ------
@@ -43,7 +46,33 @@ CREATE TABLE account_status_history (
   changed_by  INT NULL,
   changed_at  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
-  FOREIGN KEY (changed_by) REFERENCES users(id)
+  FOREIGN KEY (changed_by) REFERENCES users(id) ON DELETE SET NULL
+);
+
+-- 1d. TERMS ACCEPTANCES: every time someone scrolls through and accepts the Terms & Conditions
+CREATE TABLE terms_acceptances (
+  id               INT AUTO_INCREMENT PRIMARY KEY,
+  user_id          INT NOT NULL,
+  terms_version    VARCHAR(20) NOT NULL,          -- e.g. 2026-12-14
+  scrolled_to_end  TINYINT(1) NOT NULL DEFAULT 0, -- 1 = Accept was pressed after reading to the end
+  ip_address       VARCHAR(45) NULL,
+  user_agent       VARCHAR(255) NULL,
+  accepted_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
+-- 1c. DELETED ACCOUNTS: audit log, one row per deleted user ------------
+-- Filled by the trigger trg_users_before_delete (created by backend/config.php),
+-- so it also records deletes made directly in phpMyAdmin (deleted_by = NULL then).
+CREATE TABLE deleted_accounts (
+  id                INT AUTO_INCREMENT PRIMARY KEY,
+  user_id           INT NOT NULL,                 -- id the account had
+  full_name         VARCHAR(150) NOT NULL,
+  role              VARCHAR(20) NOT NULL,
+  bookings_deleted  INT NOT NULL DEFAULT 0,       -- bookings removed with it (customers)
+  reason            VARCHAR(255) NULL,
+  deleted_by        INT NULL,                     -- Owner who deleted it (NULL = deleted in phpMyAdmin)
+  deleted_at        DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
 -- 2. HELMET TYPES (rates and fees live here) ----------------------------
@@ -119,8 +148,8 @@ CREATE TABLE bookings (
   notes            VARCHAR(255) NULL,
   handled_by       INT NULL,
   created_at       TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  FOREIGN KEY (customer_id) REFERENCES users(id),
-  FOREIGN KEY (handled_by)  REFERENCES users(id)
+  FOREIGN KEY (customer_id) REFERENCES users(id) ON DELETE CASCADE,   -- deleting a customer deletes their bookings
+  FOREIGN KEY (handled_by)  REFERENCES users(id) ON DELETE SET NULL   -- deleting a staff member keeps the booking
 );
 
 -- 7. BOOKING HELMETS (rates copied at booking time) ----------------------
@@ -160,10 +189,10 @@ CREATE TABLE inspections (
   result             ENUM('ok','damaged','lost') NOT NULL DEFAULT 'ok',
   notes              VARCHAR(255) NULL,
   photo              VARCHAR(255) NULL,
-  inspected_by       INT NOT NULL,
+  inspected_by       INT NULL,
   inspected_at       DATETIME NOT NULL,
   FOREIGN KEY (booking_helmet_id) REFERENCES booking_helmets(id) ON DELETE CASCADE,
-  FOREIGN KEY (inspected_by)      REFERENCES users(id)
+  FOREIGN KEY (inspected_by)      REFERENCES users(id) ON DELETE SET NULL
 );
 
 -- 10. CHARGES (every fee, itemized) --------------------------------------
@@ -177,13 +206,13 @@ CREATE TABLE charges (
   qty                INT NOT NULL DEFAULT 1,               -- e.g. late hours
   amount             DECIMAL(10,2) NOT NULL,
   note               VARCHAR(255) NULL,
-  created_by         INT NOT NULL,
+  created_by         INT NULL,
   created_at         TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
   FOREIGN KEY (booking_id)        REFERENCES bookings(id) ON DELETE CASCADE,
-  FOREIGN KEY (booking_helmet_id) REFERENCES booking_helmets(id),
-  FOREIGN KEY (booking_extra_id)  REFERENCES booking_extras(id),
+  FOREIGN KEY (booking_helmet_id) REFERENCES booking_helmets(id) ON DELETE CASCADE,
+  FOREIGN KEY (booking_extra_id)  REFERENCES booking_extras(id) ON DELETE CASCADE,
   FOREIGN KEY (damage_type_id)    REFERENCES damage_types(id),
-  FOREIGN KEY (created_by)        REFERENCES users(id)
+  FOREIGN KEY (created_by)        REFERENCES users(id) ON DELETE SET NULL
 );
 
 -- 11. PAYMENTS (money in and out) ---------------------------------------
@@ -199,7 +228,7 @@ CREATE TABLE payments (
   handled_by    INT NULL,
   created_at    TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
   FOREIGN KEY (booking_id) REFERENCES bookings(id) ON DELETE CASCADE,
-  FOREIGN KEY (handled_by) REFERENCES users(id)
+  FOREIGN KEY (handled_by) REFERENCES users(id) ON DELETE SET NULL
 );
 
 -- 12. BOOKING STATUS HISTORY --------------------------------------------
@@ -211,7 +240,7 @@ CREATE TABLE booking_status_history (
   changed_by  INT NULL,
   created_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
   FOREIGN KEY (booking_id) REFERENCES bookings(id) ON DELETE CASCADE,
-  FOREIGN KEY (changed_by) REFERENCES users(id)
+  FOREIGN KEY (changed_by) REFERENCES users(id) ON DELETE SET NULL
 );
 
 -- 13. NOTIFICATIONS -----------------------------------------------------
@@ -223,7 +252,7 @@ CREATE TABLE notifications (
   message     VARCHAR(255) NOT NULL,
   is_read     TINYINT(1) NOT NULL DEFAULT 0,
   created_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  FOREIGN KEY (user_id)    REFERENCES users(id),
+  FOREIGN KEY (user_id)    REFERENCES users(id) ON DELETE CASCADE,
   FOREIGN KEY (booking_id) REFERENCES bookings(id) ON DELETE CASCADE
 );
 
@@ -241,8 +270,8 @@ CREATE TABLE feedback (
   created_at   TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at   DATETIME NULL,                      -- set when the customer edits their feedback
   FOREIGN KEY (booking_id)  REFERENCES bookings(id) ON DELETE CASCADE,
-  FOREIGN KEY (customer_id) REFERENCES users(id),
-  FOREIGN KEY (replied_by)  REFERENCES users(id)
+  FOREIGN KEY (customer_id) REFERENCES users(id) ON DELETE CASCADE,
+  FOREIGN KEY (replied_by)  REFERENCES users(id) ON DELETE SET NULL
 );
 
 -- 15. SETTINGS (key / value) --------------------------------------------

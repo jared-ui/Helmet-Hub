@@ -1,11 +1,12 @@
 import PasswordInput from './PasswordInput';
+import LegalModal from './LegalModal';
 import { PHONE_HINT, cleanPhone, phoneProblem, passwordProblem, cleanName } from '../validators';
 import React, { useState, useEffect } from 'react';
 import {
   LayoutDashboard, CalendarCheck, LogOut, LogIn, ShieldCheck, Package,
   DollarSign, Users, Settings, BarChart3, Search, QrCode, CheckCircle2,
   AlertTriangle, Printer, Sparkles, RefreshCw, Plus, Camera, Check, Lock, Eye, UserCog, KeyRound, MessageSquare,
-  UserX, UserCheck, History, X, ArrowLeft
+  UserX, UserCheck, History, X, ArrowLeft, Trash2
 } from 'lucide-react';
 
 // Active / Deactivated pill with who, when and why (from users.account_status + status_* columns)
@@ -96,6 +97,18 @@ export default function StaffAdminPortal({ user, onNotify }) {
   const [statusBusy, setStatusBusy] = useState(false);
   const [statusHistory, setStatusHistory] = useState(null); // { person, rows }
   const [customerStatusFilter, setCustomerStatusFilter] = useState('all'); // all | active | deactivated
+  // Owner: delete an account for good (pop-up shows what goes with it, asks to type the email)
+  const [deleteTarget, setDeleteTarget] = useState(null); // { person, kind, preview }
+  const [deleteEmail, setDeleteEmail] = useState('');
+  const [deleteReason, setDeleteReason] = useState('');
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const [deletedLog, setDeletedLog] = useState(null); // rows of deleted_accounts
+  const [showPolicy, setShowPolicy] = useState(false); // Account Policy pop-up
+  const policyLink = (section) => (
+    <button type="button" onClick={() => setShowPolicy(true)} className="font-bold text-[#FF6B00] underline">
+      Account Policy {section}
+    </button>
+  );
 
   // Owner (admin) = sees every record; manages accounts (add staff, deactivate / reactivate customers and staff).
   // Staff = does the shop work (bookings, pick-up, returns, helmets, prices, settings).
@@ -591,6 +604,43 @@ export default function StaffAdminPortal({ user, onNotify }) {
       onNotify(err.message, 'error');
     }
   };
+  const openDelete = async (person, kind) => {
+    try {
+      const preview = await apiRequest('account_delete_preview', { params: { user_id: person.id } });
+      setDeleteEmail('');
+      setDeleteReason('');
+      setDeleteTarget({ person, kind, preview });
+    } catch (err) {
+      onNotify(err.message, 'error');
+    }
+  };
+  const confirmDelete = async (e) => {
+    e.preventDefault();
+    if (!deleteTarget) return;
+    const { person } = deleteTarget;
+    setDeleteBusy(true);
+    try {
+      await apiRequest('account_delete', {
+        method: 'POST',
+        body: { user_id: person.id, confirm_email: deleteEmail, reason: deleteReason.trim() },
+      });
+      onNotify(`${person.full_name}'s account was deleted.`, 'success');
+      setDeleteTarget(null);
+      loadAll();
+    } catch (err) {
+      onNotify(err.message, 'error');
+    } finally {
+      setDeleteBusy(false);
+    }
+  };
+  const openDeletedLog = async () => {
+    try {
+      const r = await apiRequest('deleted_accounts');
+      setDeletedLog(r.deleted || []);
+    } catch (err) {
+      onNotify(err.message, 'error');
+    }
+  };
   const accountActions = (person, kind) => (
     <div className="flex flex-nowrap justify-end gap-2 whitespace-nowrap">
       <button
@@ -619,6 +669,17 @@ export default function StaffAdminPortal({ user, onNotify }) {
             <UserCheck className="w-3.5 h-3.5" /> Reactivate
           </button>
         ))}
+      {isOwner && (
+        <button
+          type="button"
+          onClick={() => openDelete(person, kind)}
+          title="Delete account for good"
+          aria-label={`Delete ${person.full_name}`}
+          className="inline-flex items-center px-2 py-1.5 rounded-lg border border-gray-300 text-gray-500 hover:border-red-400 hover:bg-red-50 hover:text-red-700"
+        >
+          <Trash2 className="w-3.5 h-3.5" />
+        </button>
+      )}
     </div>
   );
 
@@ -647,7 +708,8 @@ export default function StaffAdminPortal({ user, onNotify }) {
               <p className="mt-3 rounded-xl bg-gray-50 p-3 text-xs leading-relaxed text-gray-600">
                 {activate
                   ? 'They can sign in again with their old password. Their bookings and feedback were kept.'
-                  : 'They are signed out right away and cannot sign in until you reactivate them. Their bookings, payments and feedback are kept.'}
+                  : 'They are signed out right away and cannot sign in until you reactivate them. Their bookings, payments and feedback are kept.'}{' '}
+                See {policyLink('§3')} for valid reasons.
               </p>
               <label className="mt-4 block text-xs font-bold uppercase text-gray-500">
                 Reason {activate ? '(optional)' : '(required)'}
@@ -679,6 +741,126 @@ export default function StaffAdminPortal({ user, onNotify }) {
           </div>
         );
       })()}
+      {showPolicy && (
+        <div className="relative z-[70]">
+          <LegalModal doc="account" settings={catalog.settings || {}} onClose={() => setShowPolicy(false)} />
+        </div>
+      )}
+      {deleteTarget && (() => {
+        const { person: p, kind, preview: pv } = deleteTarget;
+        const blocked = pv.open_bookings > 0;
+        const matches = deleteEmail.trim().toLowerCase() === String(p.email).toLowerCase();
+        return (
+          <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm" onClick={() => !deleteBusy && setDeleteTarget(null)}>
+            <form onSubmit={confirmDelete} onClick={(e) => e.stopPropagation()} className="w-full max-w-md rounded-2xl bg-white p-6 shadow-2xl">
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-red-50 text-red-600">
+                  <Trash2 className="w-5 h-5" />
+                </div>
+                <button type="button" onClick={() => setDeleteTarget(null)} className="text-gray-400 hover:text-gray-700" aria-label="Close">
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+              <h3 className="mt-4 font-heading text-xl font-extrabold text-[#1F2328]">Delete this {kind === 'staff' ? 'staff' : 'customer'} account for good?</h3>
+              <p className="mt-1 text-sm text-gray-600">
+                <b>{p.full_name}</b> · {p.email}
+              </p>
+
+              {blocked ? (
+                <p className="mt-4 rounded-xl border border-red-200 bg-red-50 p-3 text-sm text-red-800">
+                  This customer has {pv.open_bookings} booking{pv.open_bookings > 1 ? 's' : ''} that {pv.open_bookings > 1 ? 'are' : 'is'} not finished yet.
+                  Finish or cancel {pv.open_bookings > 1 ? 'them' : 'it'} first, or deactivate the account instead.
+                </p>
+              ) : (
+                <>
+                  <div className="mt-4 rounded-xl bg-gray-50 p-3 text-xs leading-relaxed text-gray-700">
+                    {kind === 'staff' ? (
+                      <>
+                        The account is removed from the database. The <b>{pv.handled}</b> booking{pv.handled === 1 ? '' : 's'} this staff member handled
+                        stay in the records, with "handled by" left empty.
+                      </>
+                    ) : (
+                      <>
+                        Also deleted: <b>{pv.bookings}</b> booking{pv.bookings === 1 ? '' : 's'}, <b>{pv.payments}</b> payment{pv.payments === 1 ? '' : 's'}
+                        {pv.paid_total > 0 ? <> (<b>PHP {Number(pv.paid_total).toLocaleString()}</b> leaves the sales reports)</> : null}
+                        {' '}and <b>{pv.feedback}</b> review{pv.feedback === 1 ? '' : 's'}.
+                      </>
+                    )}
+                    <span className="mt-2 block text-gray-500">
+                      This cannot be undone. To keep the history, deactivate the account instead. See {policyLink('§4')}.
+                    </span>
+                  </div>
+                  <label className="mt-4 block text-xs font-bold uppercase text-gray-500">Reason (optional)</label>
+                  <input
+                    value={deleteReason}
+                    onChange={(e) => setDeleteReason(e.target.value.slice(0, 255))}
+                    placeholder="e.g. Customer asked to remove their account"
+                    className="mt-1 w-full rounded-xl border border-gray-300 px-3 py-2 text-sm outline-none focus:border-red-400"
+                  />
+                  <label className="mt-3 block text-xs font-bold uppercase text-gray-500">
+                    Type <span className="normal-case text-red-600">{p.email}</span> to confirm
+                  </label>
+                  <input
+                    value={deleteEmail}
+                    onChange={(e) => setDeleteEmail(e.target.value)}
+                    autoFocus
+                    autoComplete="off"
+                    className="mt-1 w-full rounded-xl border border-gray-300 px-3 py-2 text-sm outline-none focus:border-red-400"
+                  />
+                </>
+              )}
+              <div className="mt-5 flex justify-end gap-2">
+                <button type="button" onClick={() => setDeleteTarget(null)} className="rounded-xl border border-gray-300 px-4 py-2 text-sm font-bold">
+                  Cancel
+                </button>
+                {!blocked && (
+                  <button
+                    type="submit"
+                    disabled={deleteBusy || !matches}
+                    className="rounded-xl bg-red-600 px-4 py-2 text-sm font-bold text-white hover:bg-red-700 disabled:opacity-40"
+                  >
+                    {deleteBusy ? 'Deleting…' : 'Delete account'}
+                  </button>
+                )}
+              </div>
+            </form>
+          </div>
+        );
+      })()}
+      {deletedLog && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm" onClick={() => setDeletedLog(null)}>
+          <div onClick={(e) => e.stopPropagation()} className="w-full max-w-lg rounded-2xl bg-white p-6 shadow-2xl">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <div className="text-xs font-bold uppercase text-[#FF6B00]">deleted_accounts table</div>
+                <h3 className="font-heading text-xl font-extrabold text-[#1F2328]">Deleted accounts</h3>
+              </div>
+              <button type="button" onClick={() => setDeletedLog(null)} className="text-gray-400 hover:text-gray-700" aria-label="Close">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            {deletedLog.length === 0 ? (
+              <p className="mt-4 text-sm text-gray-500">No accounts have been deleted.</p>
+            ) : (
+              <ul className="mt-4 max-h-[60vh] space-y-3 overflow-y-auto">
+                {deletedLog.map((d) => (
+                  <li key={d.id} className="rounded-xl border border-gray-200 p-3 text-sm">
+                    <div className="flex items-center justify-between gap-2">
+                      <b className="text-[#1F2328]">{d.full_name}</b>
+                      <span className="text-[11px] font-bold uppercase text-gray-500">{d.role} · was id {d.user_id}</span>
+                    </div>
+                    <div className="mt-0.5 text-xs text-gray-500">
+                      {formatDateTime(d.deleted_at)} · {d.deleted_by_name ? `by ${d.deleted_by_name}` : 'deleted directly in the database'}
+                      {Number(d.bookings_deleted) > 0 ? ` · ${d.bookings_deleted} booking(s) removed` : ''}
+                    </div>
+                    {d.reason && <div className="mt-0.5 text-xs italic text-gray-600">"{d.reason}"</div>}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        </div>
+      )}
       {statusHistory && (
         <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm" onClick={() => setStatusHistory(null)}>
           <div onClick={(e) => e.stopPropagation()} className="w-full max-w-md rounded-2xl bg-white p-6 shadow-2xl">
@@ -2634,6 +2816,13 @@ export default function StaffAdminPortal({ user, onNotify }) {
                     {label}
                   </button>
                 ))}
+                <button
+                  type="button"
+                  onClick={openDeletedLog}
+                  className="ml-auto inline-flex items-center gap-1 px-3 py-1.5 rounded-full text-xs font-bold border border-gray-300 bg-white text-gray-600 hover:border-[#FF6B00]"
+                >
+                  <Trash2 className="w-3.5 h-3.5" /> Deleted accounts
+                </button>
               </div>
 
               {resetResult && (
