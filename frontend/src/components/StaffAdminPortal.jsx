@@ -5,7 +5,7 @@ import {
   LayoutDashboard, CalendarCheck, LogOut, LogIn, ShieldCheck, Package,
   DollarSign, Users, Settings, BarChart3, Search, QrCode, CheckCircle2,
   AlertTriangle, Printer, Sparkles, RefreshCw, Plus, Camera, Check, Lock, Eye, UserCog, KeyRound, MessageSquare,
-  UserX, UserCheck, History, X
+  UserX, UserCheck, History, X, ArrowLeft
 } from 'lucide-react';
 
 // Active / Deactivated pill with who, when and why (from users.account_status + status_* columns)
@@ -733,7 +733,11 @@ export default function StaffAdminPortal({ user, onNotify }) {
             return (
               <button
                 key={item.id}
-                onClick={() => setSection(item.id)}
+                onClick={() => {
+                  // opening a page from the menu starts on its list, not on a booking left open elsewhere
+                  if (item.id !== section) setSelectedBooking(null);
+                  setSection(item.id);
+                }}
                 className={`hh-side-link ${active ? 'is-active' : ''} w-full flex items-center justify-between px-3.5 py-2.5 rounded-card text-xs sm:text-sm font-semibold transition whitespace-nowrap ${
                   active
                     ? 'bg-[#FF6B00] text-white shadow-sm'
@@ -1153,6 +1157,13 @@ export default function StaffAdminPortal({ user, onNotify }) {
               </div>
             ) : (
               <div className="bg-white rounded-card border border-gray-200 p-6 shadow-sm space-y-6">
+                <button
+                  type="button"
+                  onClick={() => setSelectedBooking(null)}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-gray-300 bg-white px-3.5 py-1.5 text-xs font-bold text-gray-700 hover:border-[#FF6B00] hover:text-[#FF6B00] no-print"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" /> Back to all pick-ups
+                </button>
                 <div className="flex flex-wrap items-center justify-between border-b border-gray-200 pb-4 gap-4">
                   <div>
                     <div className="flex items-center gap-2.5">
@@ -1453,6 +1464,13 @@ export default function StaffAdminPortal({ user, onNotify }) {
               <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
                 {/* Left 2 Columns: Helmet Inspection & Returnable Extras */}
                 <div className="lg:col-span-2 space-y-5">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedBooking(null)}
+                    className="inline-flex items-center gap-1.5 rounded-full border border-gray-300 bg-white px-3.5 py-1.5 text-xs font-bold text-gray-700 hover:border-[#FF6B00] hover:text-[#FF6B00] no-print"
+                  >
+                    <ArrowLeft className="w-3.5 h-3.5" /> Back to all returns
+                  </button>
                   {/* Return header: booking, due time and late status */}
                   <div className="bg-white rounded-card border border-gray-200 p-5 shadow-sm space-y-4">
                     <div className="flex flex-wrap items-center justify-between gap-2">
