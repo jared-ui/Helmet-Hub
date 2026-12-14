@@ -40,7 +40,7 @@ SELECT * FROM v_daily_sales ORDER BY day DESC;
 SELECT * FROM v_fees_by_type;
 
 -- 10. Timeline of one booking (change HH-1042 to any booking number)
-SELECT sh.created_at, sh.status, sh.note, u.full_name AS changed_by
+SELECT sh.created_at, sh.status, sh.note, CONCAT_WS(' ', u.first_name, u.last_name) AS changed_by
 FROM booking_status_history sh
 JOIN bookings b  ON b.id = sh.booking_id
 LEFT JOIN users u ON u.id = sh.changed_by
@@ -66,7 +66,7 @@ SELECT
       AND b.due_at    > '2026-12-20 10:00:00') AS free_full_face_M;
 
 -- 13. Customer ratings
-SELECT b.booking_no, u.full_name AS customer, f.rating, f.comment
+SELECT b.booking_no, CONCAT_WS(' ', u.first_name, u.last_name) AS customer, f.rating, f.comment
 FROM feedback f
 JOIN bookings b ON b.id = f.booking_id
 JOIN users u    ON u.id = f.customer_id;

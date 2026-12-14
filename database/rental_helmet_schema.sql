@@ -11,11 +11,7 @@ USE rental_helmet;
 -- 1. USERS ------------------------------------------------------------
 CREATE TABLE users (
   id                  INT AUTO_INCREMENT PRIMARY KEY,
-  -- full_name is COMPUTED from the name parts (strict 3NF: it is never stored twice)
-  full_name           VARCHAR(150) GENERATED ALWAYS AS (TRIM(CONCAT_WS(' ', NULLIF(first_name, ''),
-                        CASE WHEN NULLIF(TRIM(TRAILING '.' FROM middle_initial), '') IS NULL THEN NULL
-                             ELSE CONCAT(TRIM(TRAILING '.' FROM middle_initial), '.') END,
-                        NULLIF(last_name, ''), NULLIF(suffix, '')))) VIRTUAL,
+  -- only the name parts are stored; the app works out the full name from them when it reads it
   last_name           VARCHAR(60)  NOT NULL,
   first_name          VARCHAR(60)  NOT NULL,
   middle_initial      VARCHAR(10)  NULL,
@@ -472,7 +468,8 @@ INSERT INTO notifications (user_id, booking_id, title, message, is_read) VALUES
 -- Every booking with the customer's name, money totals and deposit result
 CREATE OR REPLACE VIEW v_bookings AS
 SELECT b.booking_no,
-       u.full_name                                AS customer,
+       TRIM(CONCAT_WS(' ', u.first_name, NULLIF(CONCAT(TRIM(TRAILING '.' FROM u.middle_initial), '.'), '.'),
+                       u.last_name, NULLIF(u.suffix, '')))                AS customer,
        b.status,
        DATE_FORMAT(b.pickup_at, '%Y-%m-%d %H:%i') AS pickup_at,
        DATE_FORMAT(b.due_at,    '%Y-%m-%d %H:%i') AS due_at,
@@ -485,7 +482,8 @@ SELECT b.booking_no,
        b.deposit_type,
        b.deposit_total                            AS deposit,
        b.deposit_refund                           AS refund,
-       h.full_name                                AS handled_by
+       TRIM(CONCAT_WS(' ', h.first_name, NULLIF(CONCAT(TRIM(TRAILING '.' FROM h.middle_initial), '.'), '.'),
+                       h.last_name, NULLIF(h.suffix, '')))                AS handled_by
 FROM bookings b
 JOIN users u      ON u.id = b.customer_id
 LEFT JOIN users h ON h.id = b.handled_by;
@@ -540,5 +538,5 @@ GROUP BY charge_type;
 
 -- Accounts WITHOUT the password hash
 CREATE OR REPLACE VIEW v_users AS
-SELECT id, full_name, email, phone, role, is_active, created_at
+SELECT id, last_name, first_name, middle_initial, suffix, email, phone, role, is_active, created_at
 FROM users;

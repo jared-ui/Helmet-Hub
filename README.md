@@ -137,7 +137,8 @@ tick **rental_helmet** → Execute → Finish, then **Arrange → Auto-Layout**.
 - **2NF:** every table has a single-column primary key (`id`), so nothing depends on part of a key.
 - **3NF:** no column depends on another non-key column. Values that can be worked out are **computed by the database**
   (GENERATED columns), so they are never stored twice and can never disagree:
-  - `users.full_name` = first_name + middle_initial + last_name + suffix
+  - `users` stores only the name parts (`last_name`, `first_name`, `middle_initial`, `suffix`); there is **no** `full_name`
+    column. The app joins the parts into a full name when it reads them (`nameSql()` in `backend/config.php`).
   - `users.account_status` = 'active' / 'deactivated' from `is_active`
   - `booking_helmets.line_total` = hourly_rate × hours, `booking_extras.line_total` = qty × unit_price
   - `bookings.due_at` = actual pick-up time (or the planned one before pick-up) + hours

@@ -18,3 +18,4 @@ backend/storage/*.sqlite-*
 Thumbs.db
 .DS_Store
 backend/storage/.mysql_down
+backend/storage/sessions/

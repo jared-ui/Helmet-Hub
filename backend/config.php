@@ -16,6 +16,12 @@ header("Access-Control-Allow-Headers: Content-Type");
 header("Content-Type: application/json; charset=UTF-8");
 
 // Server-side login session (the browser only holds an HttpOnly cookie, never the role)
+// Sessions are kept in HelmetHub's own folder for 8 hours of inactivity. In XAMPP's shared C:\xampp\tmp
+// any PHP page could delete them after only 24 minutes, which signed people out without warning.
+$sessionDir = __DIR__ . '/storage/sessions';
+if (!is_dir($sessionDir)) @mkdir($sessionDir, 0777, true);
+if (is_dir($sessionDir) && is_writable($sessionDir)) session_save_path($sessionDir);
+ini_set('session.gc_maxlifetime', '28800');
 session_name('HELMETHUBSESSID');
 session_set_cookie_params([
     'lifetime' => 0,
@@ -75,6 +81,7 @@ function getDB(): PDO {
             PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
             PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
         ]);
+        $GLOBALS['HH_DB_DRIVER'] = 'mysql';
         ensureUserProfileColumns($pdo);
         ensureFeedbackColumns($pdo);
         ensureAccountStatus($pdo);
@@ -95,13 +102,17 @@ function getDB(): PDO {
         if (!is_dir(__DIR__ . '/storage')) {
             mkdir(__DIR__ . '/storage', 0777, true);
         }
-        // An old fallback file from before strict 3NF (users.full_name stored, not computed) is kept as a
-        // backup and a fresh one is created, because SQLite cannot turn a stored column into a computed one.
+        // users keeps only the name parts (no full_name column). An old fallback file that still has a
+        // computed full_name drops it; one with a STORED full_name (before strict 3NF) is kept as a backup
+        // and a fresh file is created.
         if (file_exists($sqlitePath) && filesize($sqlitePath) > 0) {
             $old = new PDO("sqlite:" . $sqlitePath);
             $hidden = null;
             foreach ($old->query("PRAGMA table_xinfo(users)")->fetchAll(PDO::FETCH_ASSOC) as $c) {
                 if ($c['name'] === 'full_name') $hidden = (int)$c['hidden'];
+            }
+            if ($hidden !== null && $hidden !== 0) {
+                try { $old->exec("ALTER TABLE users DROP COLUMN full_name"); $hidden = null; } catch (Throwable $e) { $hidden = 0; }
             }
             $old = null;
             if ($hidden === 0) {
@@ -114,6 +125,7 @@ function getDB(): PDO {
             PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
         ]);
         $pdo->exec("PRAGMA foreign_keys = ON;");
+        $GLOBALS['HH_DB_DRIVER'] = 'sqlite';
         if ($needsInit) {
             initSqliteSchema($pdo);
             seedDemoFeedback($pdo);
@@ -271,7 +283,7 @@ function ensureDeleteRules(PDO $pdo): void {
                 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'This customer has a booking that is not finished yet. Finish or cancel it first.';
               END IF;
               INSERT INTO deleted_accounts (user_id, full_name, role, bookings_deleted, reason, deleted_by, deleted_at)
-              VALUES (OLD.id, OLD.full_name, OLD.role,
+              VALUES (OLD.id, " . nameSql('OLD') . ", OLD.role,
                       (SELECT COUNT(*) FROM bookings WHERE customer_id = OLD.id),
                       @hh_delete_reason, @hh_actor, NOW());
             END
@@ -285,7 +297,7 @@ function ensureDeleteRules(PDO $pdo): void {
  * SQLite fallback: the same steps by hand.
  */
 function deleteAccount(PDO $pdo, array $me, int $uid, string $reason): ?string {
-    $stmt = $pdo->prepare("SELECT id, role, full_name FROM users WHERE id = ?");
+    $stmt = $pdo->prepare("SELECT id, role, " . nameSql() . " AS full_name FROM users WHERE id = ?");
     $stmt->execute([$uid]);
     $target = $stmt->fetch();
     if (!$target) return 'Account not found.';
@@ -370,7 +382,8 @@ function splitFullName(string $full): array {
 
 /**
  * Strict 3NF (MySQL / MariaDB). No column may depend on another non-key column, so:
- *  - users.full_name            is COMPUTED from first_name + middle_initial + last_name + suffix
+ *  - users stores ONLY the name parts (last_name, first_name, middle_initial, suffix). There is no full_name
+ *    column; the full name is worked out from the parts when it is read (nameSql()).
  *  - booking_helmets.line_total is COMPUTED as hourly_rate * hours
  *  - booking_extras.line_total  is COMPUTED as qty * unit_price
  *  - bookings.due_at            is COMPUTED as (picked_up_at, or pickup_at before pick-up) + hours
@@ -380,7 +393,22 @@ function splitFullName(string $full): array {
  *    booking of every charge.
  * Computed (GENERATED) columns are worked out by the database, so they can never disagree with their source.
  */
-const FULL_NAME_EXPR = "TRIM(CONCAT_WS(' ', NULLIF(first_name, ''), CASE WHEN NULLIF(TRIM(TRAILING '.' FROM middle_initial), '') IS NULL THEN NULL ELSE CONCAT(TRIM(TRAILING '.' FROM middle_initial), '.') END, NULLIF(last_name, ''), NULLIF(suffix, '')))";
+/**
+ * SQL that works out a user's full name from the name parts, e.g. "Juan A. Dela Cruz Jr.".
+ * $a = table alias (u, h, OLD ...). Used in SELECTs, searches, views and the delete trigger.
+ */
+function nameSql(string $a = ''): string {
+    $p = $a !== '' ? $a . '.' : '';
+    if (($GLOBALS['HH_DB_DRIVER'] ?? 'mysql') === 'sqlite') {
+        return "TRIM(REPLACE(COALESCE(NULLIF({$p}first_name, ''), '') || ' ' || "
+             . "COALESCE(NULLIF(RTRIM({$p}middle_initial, '.'), '') || '.', '') || ' ' || "
+             . "COALESCE(NULLIF({$p}last_name, ''), '') || ' ' || COALESCE(NULLIF({$p}suffix, ''), ''), '  ', ' '))";
+    }
+    return "TRIM(CONCAT_WS(' ', NULLIF({$p}first_name, ''), "
+         . "CASE WHEN NULLIF(TRIM(TRAILING '.' FROM {$p}middle_initial), '') IS NULL THEN NULL "
+         . "ELSE CONCAT(TRIM(TRAILING '.' FROM {$p}middle_initial), '.') END, "
+         . "NULLIF({$p}last_name, ''), NULLIF({$p}suffix, '')))";
+}
 
 function ensureStrict3NF(PDO $pdo): void {
     $gen = [];
@@ -394,11 +422,32 @@ function ensureStrict3NF(PDO $pdo): void {
     ")->fetchAll() as $r) {
         $gen[$r['k']] = stripos((string)$r['extra'], 'GENERATED') !== false || stripos((string)$r['extra'], 'VIRTUAL') !== false || stripos((string)$r['extra'], 'PERSISTENT') !== false;
     }
-    if (!($gen['users.full_name'] ?? true)) {
-        fillMissingNameParts($pdo);   // first / last name must be filled before full_name is worked out from them
+    if (array_key_exists('users.full_name', $gen)) {
+        // remove users.full_name: only the name parts are kept
+        fillMissingNameParts($pdo);   // first / last name must be filled before full_name goes
         $pdo->exec("ALTER TABLE users MODIFY first_name VARCHAR(60) NOT NULL, MODIFY last_name VARCHAR(60) NOT NULL");
+        $pdo->exec("DROP TRIGGER IF EXISTS trg_users_before_delete");
         $pdo->exec("ALTER TABLE users DROP COLUMN full_name");
-        $pdo->exec("ALTER TABLE users ADD COLUMN full_name VARCHAR(150) GENERATED ALWAYS AS (" . FULL_NAME_EXPR . ") VIRTUAL AFTER id");
+        ensureDeleteRules($pdo);      // puts the delete trigger back, now reading the name parts
+        $pdo->exec("
+            CREATE OR REPLACE VIEW v_bookings AS
+            SELECT b.booking_no, " . nameSql('u') . " AS customer, b.status,
+                   DATE_FORMAT(b.pickup_at, '%Y-%m-%d %H:%i') AS pickup_at,
+                   DATE_FORMAT(b.due_at,    '%Y-%m-%d %H:%i') AS due_at,
+                   b.hours,
+                   (SELECT COUNT(*) FROM booking_helmets bh WHERE bh.booking_id = b.id) AS helmets,
+                   b.rental_total + b.extras_total AS bill, b.fees_total AS fees, b.payment_method AS paid_via,
+                   b.payment_status, b.deposit_type, b.deposit_total AS deposit, b.deposit_refund AS refund,
+                   " . nameSql('h') . " AS handled_by
+            FROM bookings b
+            JOIN users u      ON u.id = b.customer_id
+            LEFT JOIN users h ON h.id = b.handled_by
+        ");
+        $pdo->exec("
+            CREATE OR REPLACE VIEW v_users AS
+            SELECT id, last_name, first_name, middle_initial, suffix, email, phone, role, is_active, created_at
+            FROM users
+        ");
     }
     if (!($gen['booking_helmets.line_total'] ?? true)) {
         $pdo->exec("ALTER TABLE booking_helmets DROP COLUMN line_total");
@@ -463,8 +512,12 @@ function splitNameParts(string $full): array {
     return [$first, $mi, $last, $suffix];
 }
 
-/** Any account (owner, staff, older customers) with an empty first / last name gets them from full_name. */
+/** Before full_name was removed: any account with an empty first / last name gets them from the old full_name. */
 function fillMissingNameParts(PDO $pdo): void {
+    $hasFullName = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'sqlite'
+        ? in_array('full_name', array_column($pdo->query("PRAGMA table_xinfo(users)")->fetchAll(), 'name'), true)
+        : (bool)$pdo->query("SHOW COLUMNS FROM users LIKE 'full_name'")->fetch();
+    if (!$hasFullName) return;
     $rows = $pdo->query("SELECT id, full_name FROM users WHERE first_name IS NULL OR first_name = '' OR last_name IS NULL OR last_name = ''")->fetchAll();
     $upd = $pdo->prepare("UPDATE users SET first_name = COALESCE(NULLIF(first_name, ''), ?), last_name = COALESCE(NULLIF(last_name, ''), ?) WHERE id = ?");
     foreach ($rows as $r) {
@@ -671,12 +724,7 @@ function initSqliteSchema(PDO $pdo): void {
     $pdo->exec("
         CREATE TABLE users (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
-          -- computed from the name parts (strict 3NF)
-          full_name TEXT GENERATED ALWAYS AS (
-            TRIM(REPLACE(COALESCE(NULLIF(first_name, ''), '') || ' ' ||
-                 COALESCE(NULLIF(RTRIM(middle_initial, '.'), '') || '.', '') || ' ' ||
-                 COALESCE(NULLIF(last_name, ''), '') || ' ' || COALESCE(NULLIF(suffix, ''), ''), '  ', ' '))
-          ) VIRTUAL,
+          -- only the name parts are stored (no full_name column)
           last_name TEXT NOT NULL,
           first_name TEXT NOT NULL,
           middle_initial TEXT NULL,
@@ -955,7 +1003,7 @@ function initSqliteSchema(PDO $pdo): void {
         }
     }
 
-    // full_name is computed from first_name + last_name
+    // users stores only the name parts
     $stmtUser = $pdo->prepare("INSERT INTO users (id, first_name, last_name, email, phone, password_hash, role, privacy_consent_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)");
     $users = [
         [1, 'Jared',    'Tuason',     'admin@gmail.com',      '09171111111', $hashAdmin, 'admin',    $now, $now],
@@ -1162,7 +1210,7 @@ function currentUser(PDO $pdo): ?array {
     $cached = null;
     $uid = (int)($_SESSION['user_id'] ?? 0);
     if ($uid > 0) {
-        $stmt = $pdo->prepare("SELECT id, full_name, last_name, first_name, middle_initial, suffix, gender, email, phone, role, privacy_consent_at, terms_version, terms_accepted_at, is_active, created_at FROM users WHERE id = ? AND is_active = 1");
+        $stmt = $pdo->prepare("SELECT id, " . nameSql() . " AS full_name, last_name, first_name, middle_initial, suffix, gender, email, phone, role, privacy_consent_at, terms_version, terms_accepted_at, is_active, created_at FROM users WHERE id = ? AND is_active = 1");
         $stmt->execute([$uid]);
         $cached = $stmt->fetch() ?: null;
         if (!$cached) {

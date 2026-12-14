@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { Shield, LogOut, CheckCircle2, AlertCircle, X } from 'lucide-react';
-import { apiRequest } from './api';
+import { apiRequest, SESSION_ENDED } from './api';
 import CustomerPortal from './components/CustomerPortal';
 import StaffAdminPortal from './components/StaffAdminPortal';
 import { QRCodeSVG, StatusBadge, formatPHP, formatDateTime } from './components/QRCodeSVG';
@@ -121,6 +121,7 @@ export default function App() {
         .then((res) => {
           if (res.deactivated) kickedOut('This account has been deactivated. Please contact HelmetHub staff for help.');
           else if (res.deleted) kickedOut('This account no longer exists. Please create a new account or contact HelmetHub staff.');
+          else if (!res.user) kickedOut(SESSION_ENDED);   // server session ended while the page was open
         })
         .catch(() => {});
     const timer = setInterval(check, 20000);

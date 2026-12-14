@@ -15,8 +15,8 @@ $body = getJsonBody();
 // Helper to hydrate full booking details
 function getFullBooking(PDO $pdo, int $bookingId): ?array {
     $stmt = $pdo->prepare("
-        SELECT b.*, u.full_name AS customer_name, u.email AS customer_email, u.phone AS customer_phone,
-               h.full_name AS handler_name
+        SELECT b.*, " . nameSql('u') . " AS customer_name, u.email AS customer_email, u.phone AS customer_phone,
+               " . nameSql('h') . " AS handler_name
         FROM bookings b
         JOIN users u ON u.id = b.customer_id
         LEFT JOIN users h ON h.id = b.handled_by
@@ -41,7 +41,7 @@ function getFullBooking(PDO $pdo, int $bookingId): ?array {
     // Inspections for each booking helmet
     foreach ($booking['helmets'] as &$bh) {
         $stmtInsp = $pdo->prepare("
-            SELECT i.*, u.full_name AS inspector_name
+            SELECT i.*, " . nameSql('u') . " AS inspector_name
             FROM inspections i
             LEFT JOIN users u ON u.id = i.inspected_by
             WHERE i.booking_helmet_id = ?
@@ -80,7 +80,7 @@ function getFullBooking(PDO $pdo, int $bookingId): ?array {
 
     // Status History
     $stmtHist = $pdo->prepare("
-        SELECT sh.*, u.full_name AS changed_by_name
+        SELECT sh.*, " . nameSql('u') . " AS changed_by_name
         FROM booking_status_history sh
         LEFT JOIN users u ON u.id = sh.changed_by
         WHERE sh.booking_id = ?
@@ -220,7 +220,7 @@ try {
                 jsonResponse(['error' => 'Please enter both email and password.'], 400);
             }
 
-            $stmt = $pdo->prepare("SELECT * FROM users WHERE LOWER(email) = ?");
+            $stmt = $pdo->prepare("SELECT users.*, " . nameSql() . " AS full_name FROM users WHERE LOWER(email) = ?");
             $stmt->execute([$email]);
             $user = $stmt->fetch();
 
@@ -298,14 +298,14 @@ try {
             $dup->execute([$email, $phone, $me['id']]);
             if ($dup->fetch()) jsonResponse(['error' => 'Another account already uses that email or phone number.'], 409);
             if ($name !== (string)$me['full_name']) {
-                // name changed -> save its parts (full_name is computed from them by the database)
+                // name changed -> save its parts (the full name is worked out from them when it is read)
                 [$first, $mi, $last, $suffix] = splitNameParts($name);
                 $pdo->prepare("UPDATE users SET first_name = ?, middle_initial = ?, last_name = ?, suffix = ? WHERE id = ?")
                     ->execute([$first, $mi !== '' ? $mi : null, $last, $suffix !== '' ? $suffix : null, $me['id']]);
             }
             $pdo->prepare("UPDATE users SET email = ?, phone = ? WHERE id = ?")
                 ->execute([$email, $phone, $me['id']]);
-            $stmt = $pdo->prepare("SELECT id, full_name, last_name, first_name, middle_initial, suffix, gender, email, phone, role, privacy_consent_at, terms_version, terms_accepted_at, is_active, created_at FROM users WHERE id = ?");
+            $stmt = $pdo->prepare("SELECT id, " . nameSql() . " AS full_name, last_name, first_name, middle_initial, suffix, gender, email, phone, role, privacy_consent_at, terms_version, terms_accepted_at, is_active, created_at FROM users WHERE id = ?");
             $stmt->execute([$me['id']]);
             jsonResponse(['user' => $stmt->fetch(), 'message' => 'Profile updated.']);
             break;
@@ -336,7 +336,7 @@ try {
             $me = requireRole($pdo, ['staff']);
             if ($method !== 'POST') jsonResponse(['error' => 'Use POST.'], 405);
             $uid = (int)($body['user_id'] ?? 0);
-            $stmt = $pdo->prepare("SELECT id, full_name, email, role FROM users WHERE id = ? AND is_active = 1");
+            $stmt = $pdo->prepare("SELECT id, " . nameSql() . " AS full_name, email, role FROM users WHERE id = ? AND is_active = 1");
             $stmt->execute([$uid]);
             $target = $stmt->fetch();
             if (!$target || $target['role'] === 'admin') jsonResponse(['error' => 'Account not found.'], 404);
@@ -386,15 +386,15 @@ try {
             requireRole($pdo, ['staff', 'admin']);
             $q = '%' . strtolower(trim($_GET['search'] ?? '')) . '%';
             $stmt = $pdo->prepare("
-                SELECT u.id, u.full_name, u.email, u.phone, u.is_active, u.account_status, u.status_changed_at, u.status_reason,
-                       (SELECT a.full_name FROM users a WHERE a.id = u.status_changed_by) AS status_changed_by_name,
+                SELECT u.id, " . nameSql('u') . " AS full_name, u.email, u.phone, u.is_active, u.account_status, u.status_changed_at, u.status_reason,
+                       (SELECT " . nameSql('a') . " FROM users a WHERE a.id = u.status_changed_by) AS status_changed_by_name,
                        u.created_at, u.locked_until,
                        (SELECT COUNT(*) FROM bookings b WHERE b.customer_id = u.id) AS bookings_count,
                        (SELECT COALESCE(SUM(b.rental_total + b.extras_total + b.fees_total), 0) FROM bookings b
                          WHERE b.customer_id = u.id AND b.status NOT IN ('cancelled', 'no_show', 'pending')) AS total_spent,
                        (SELECT MAX(b.pickup_at) FROM bookings b WHERE b.customer_id = u.id) AS last_booking
                 FROM users u
-                WHERE u.role = 'customer' AND (LOWER(u.full_name) LIKE ? OR LOWER(u.email) LIKE ? OR u.phone LIKE ?)
+                WHERE u.role = 'customer' AND (LOWER(" . nameSql('u') . ") LIKE ? OR LOWER(u.email) LIKE ? OR u.phone LIKE ?)
                 ORDER BY u.id DESC
                 LIMIT 200
             ");
@@ -414,7 +414,7 @@ try {
                 jsonResponse(['error' => $err], 400);
             }
             $hist = $pdo->prepare("
-                SELECT h.action, h.reason, h.changed_at, a.full_name AS changed_by_name
+                SELECT h.action, h.reason, h.changed_at, " . nameSql('a') . " AS changed_by_name
                 FROM account_status_history h LEFT JOIN users a ON a.id = h.changed_by
                 WHERE h.user_id = ? ORDER BY h.id DESC LIMIT 1
             ");
@@ -467,7 +467,7 @@ try {
             requireRole($pdo, ['staff', 'admin']);
             $rows = $pdo->query("
                 SELECT d.id, d.user_id, d.full_name, d.role, d.bookings_deleted, d.reason, d.deleted_at,
-                       a.full_name AS deleted_by_name
+                       " . nameSql('a') . " AS deleted_by_name
                 FROM deleted_accounts d LEFT JOIN users a ON a.id = d.deleted_by
                 ORDER BY d.id DESC LIMIT 100
             ")->fetchAll();
@@ -480,7 +480,7 @@ try {
             requireRole($pdo, ['staff', 'admin']);
             $uid = (int)($_GET['user_id'] ?? 0);
             $hist = $pdo->prepare("
-                SELECT h.id, h.action, h.reason, h.changed_at, a.full_name AS changed_by_name
+                SELECT h.id, h.action, h.reason, h.changed_at, " . nameSql('a') . " AS changed_by_name
                 FROM account_status_history h LEFT JOIN users a ON a.id = h.changed_by
                 WHERE h.user_id = ? ORDER BY h.id DESC
             ");
@@ -499,7 +499,7 @@ try {
         case 'public_reviews': {
             $limit = max(1, min(100, (int)($_GET['limit'] ?? 6)));
             $rows = $pdo->query("
-                SELECT f.id, f.customer_id, f.rating, f.comment, f.created_at, f.updated_at, f.booking_id, f.reply, f.replied_at, u.full_name
+                SELECT f.id, f.customer_id, f.rating, f.comment, f.created_at, f.updated_at, f.booking_id, f.reply, f.replied_at, " . nameSql('u') . " AS full_name
                 FROM feedback f JOIN users u ON u.id = f.customer_id
                 WHERE f.is_hidden = 0
                 ORDER BY f.id DESC
@@ -608,8 +608,8 @@ try {
                 }
             }
             $rows = $pdo->query("
-                SELECT f.*, u.full_name AS customer_name, u.email AS customer_email, b.booking_no,
-                       r.full_name AS replied_by_name, r.role AS replied_by_role
+                SELECT f.*, " . nameSql('u') . " AS customer_name, u.email AS customer_email, b.booking_no,
+                       " . nameSql('r') . " AS replied_by_name, r.role AS replied_by_role
                 FROM feedback f
                 JOIN users u ON u.id = f.customer_id
                 LEFT JOIN bookings b ON b.id = f.booking_id
@@ -628,7 +628,7 @@ try {
                 jsonResponse(['error' => 'The terms were updated. Please read the latest version.', 'terms_version' => TERMS_VERSION], 409);
             }
             recordTermsAcceptance($pdo, (int)$me['id'], !empty($body['scrolled_to_end']));
-            $u = $pdo->prepare("SELECT id, full_name, last_name, first_name, middle_initial, suffix, gender, email, phone, role, privacy_consent_at, terms_version, terms_accepted_at, is_active, created_at FROM users WHERE id = ?");
+            $u = $pdo->prepare("SELECT id, " . nameSql() . " AS full_name, last_name, first_name, middle_initial, suffix, gender, email, phone, role, privacy_consent_at, terms_version, terms_accepted_at, is_active, created_at FROM users WHERE id = ?");
             $u->execute([(int)$me['id']]);
             jsonResponse(['user' => $u->fetch(), 'message' => 'Thanks for accepting the terms.']);
             break;
@@ -670,7 +670,7 @@ try {
             } elseif (strlen($fullName) < 2) {
                 jsonResponse(['error' => 'Enter your first name and last name.'], 400);
             } else {
-                // only a full name was sent: store its parts (full_name is computed from them)
+                // only a full name was sent: store its parts (the full name is worked out from them)
                 [$firstName, $middleInitial, $lastName, $suffix] = splitNameParts($fullName);
             }
 
@@ -716,7 +716,7 @@ try {
             $id = (int)$pdo->lastInsertId();
             recordTermsAcceptance($pdo, $id, !empty($body['scrolled_to_end']));
 
-            $stmtU = $pdo->prepare("SELECT id, full_name, last_name, first_name, middle_initial, suffix, gender, email, phone, role, privacy_consent_at, terms_version, terms_accepted_at, is_active, created_at FROM users WHERE id = ?");
+            $stmtU = $pdo->prepare("SELECT id, " . nameSql() . " AS full_name, last_name, first_name, middle_initial, suffix, gender, email, phone, role, privacy_consent_at, terms_version, terms_accepted_at, is_active, created_at FROM users WHERE id = ?");
             $stmtU->execute([$id]);
             session_regenerate_id(true);
             $_SESSION['user_id'] = $id;            // signed in right after sign-up
@@ -998,7 +998,7 @@ try {
                     JOIN helmet_units hu ON hu.id = bh.helmet_unit_id
                     WHERE hu.code LIKE ?
                 ) OR customer_id IN (
-                    SELECT u.id FROM users u WHERE u.full_name LIKE ?
+                    SELECT u.id FROM users u WHERE " . nameSql('u') . " LIKE ?
                 ))";
                 $params[] = "%{$search}%";
                 $params[] = "%{$search}%";
@@ -1798,8 +1798,8 @@ try {
             }
 
             $staff = $pdo->query("
-                SELECT u.id, u.full_name, u.email, u.phone, u.role, u.is_active, u.account_status, u.status_changed_at, u.status_reason,
-                       (SELECT a.full_name FROM users a WHERE a.id = u.status_changed_by) AS status_changed_by_name, u.created_at
+                SELECT u.id, " . nameSql('u') . " AS full_name, u.email, u.phone, u.role, u.is_active, u.account_status, u.status_changed_at, u.status_reason,
+                       (SELECT " . nameSql('a') . " FROM users a WHERE a.id = u.status_changed_by) AS status_changed_by_name, u.created_at
                 FROM users u WHERE u.role = 'staff' ORDER BY u.id ASC
             ")->fetchAll();
             jsonResponse(['staff' => $staff]);
@@ -1888,7 +1888,7 @@ try {
             ")->fetchAll();
 
             $feedbackList = $pdo->query("
-                SELECT f.*, u.full_name AS customer_name, b.booking_no
+                SELECT f.*, " . nameSql('u') . " AS customer_name, b.booking_no
                 FROM feedback f
                 JOIN users u ON u.id = f.customer_id
                 JOIN bookings b ON b.id = f.booking_id
