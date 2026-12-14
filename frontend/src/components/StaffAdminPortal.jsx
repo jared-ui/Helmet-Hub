@@ -114,6 +114,7 @@ export default function StaffAdminPortal({ user, onNotify }) {
   // Staff = does the shop work (bookings, pick-up, returns, helmets, prices, settings).
   const isOwner = user?.role === 'admin';
   const canEdit = user?.role === 'staff';
+  const canEditPrices = isOwner; // only the Owner changes prices and fees; Staff can only view them
 
   const loadAll = async () => {
     try {
@@ -970,7 +971,7 @@ export default function StaffAdminPortal({ user, onNotify }) {
           <div className="bg-blue-50 border border-blue-200 text-blue-900 rounded-card px-4 py-3 text-sm flex items-center gap-2 no-print">
             <Eye className="w-4 h-4 shrink-0" />
             <span>
-              <b>Owner view-only mode.</b> You can see all records: bookings, helmets, sales, prices, staff and reports, add new staff accounts, and deactivate or reactivate customer and staff accounts.
+              <b>Owner view-only mode.</b> You can see all records: bookings, helmets, sales, prices, staff and reports, add new staff accounts, deactivate or reactivate customer and staff accounts, and change prices and fees (Fees & Prices page and the late fee in Shop Settings).
               Staff handle all the work at the counter.
             </span>
           </div>
@@ -2393,7 +2394,7 @@ export default function StaffAdminPortal({ user, onNotify }) {
         )}
 
         {/* =============================================================== */}
-        {/* 7. ADMIN ONLY: FEES & PRICES (Enforces Role Guard from Checklist) */}
+        {/* 7. OWNER ONLY: FEES & PRICES (Enforces Role Guard from Checklist) */}
         {/* =============================================================== */}
         {section === 'pricing' && (
           <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_340px] gap-6 items-start">
@@ -2404,12 +2405,12 @@ export default function StaffAdminPortal({ user, onNotify }) {
                   Helmet Rates, Deposits & Damage Fees
                 </h2>
                 <p className="text-xs text-gray-500">
-                  Staff update prices and fees. The Owner account can view them only.
+                  Only the Owner changes prices and fees. Staff can view them only.
                 </p>
               </div>
-              {isOwner && (
+              {!isOwner && (
                 <span className="bg-blue-100 text-blue-800 px-3 py-1 rounded-full text-xs font-bold flex items-center gap-1">
-                  <Lock className="w-3.5 h-3.5" /> View Only (Owner)
+                  <Lock className="w-3.5 h-3.5" /> View Only (Staff)
                 </span>
               )}
             </div>
@@ -2424,7 +2425,7 @@ export default function StaffAdminPortal({ user, onNotify }) {
                       <label className="block text-[10px] text-gray-500 uppercase">Rate / Hour (PHP)</label>
                       <input
                         type="number"
-                        disabled={!canEdit}
+                        disabled={!canEditPrices}
                         value={ht.hourly_rate}
                         onChange={(e) => {
                           const next = [...editHelmetTypes];
@@ -2438,7 +2439,7 @@ export default function StaffAdminPortal({ user, onNotify }) {
                       <label className="block text-[10px] text-gray-500 uppercase">Cash Deposit (PHP)</label>
                       <input
                         type="number"
-                        disabled={!canEdit}
+                        disabled={!canEditPrices}
                         value={ht.deposit_amount}
                         onChange={(e) => {
                           const next = [...editHelmetTypes];
@@ -2452,7 +2453,7 @@ export default function StaffAdminPortal({ user, onNotify }) {
                       <label className="block text-[10px] text-gray-500 uppercase">Lost Helmet Fee (PHP)</label>
                       <input
                         type="number"
-                        disabled={!canEdit}
+                        disabled={!canEditPrices}
                         value={ht.lost_fee}
                         onChange={(e) => {
                           const next = [...editHelmetTypes];
@@ -2473,7 +2474,7 @@ export default function StaffAdminPortal({ user, onNotify }) {
                     <span className="font-semibold text-sm">{dt.name}</span>
                     <input
                       type="number"
-                      disabled={!canEdit}
+                      disabled={!canEditPrices}
                       value={dt.fee}
                       onChange={(e) => {
                         const next = [...editDamageTypes];
@@ -2486,7 +2487,7 @@ export default function StaffAdminPortal({ user, onNotify }) {
                 ))}
               </div>
 
-              {canEdit && (
+              {canEditPrices && (
               <button
                 type="button"
                 onClick={async () => {
@@ -3027,8 +3028,8 @@ export default function StaffAdminPortal({ user, onNotify }) {
             </div>
             <div className="bg-white rounded-card border border-gray-200 p-5 shadow-sm text-xs text-gray-600 space-y-2.5">
               <h3 className="font-heading font-bold text-sm text-[#1F2328]">Who does what</h3>
-              <p><b className="text-[#FF6B00]">Owner</b> – views every record (bookings, sales, helmets, prices, reports) and adds new staff accounts. Changes nothing else.</p>
-              <p><b className="text-[#FF6B00]">Staff</b> – one role for everyone at the counter: confirm bookings, pick-up, returns & fees, helmets, extras, prices and shop settings.</p>
+              <p><b className="text-[#FF6B00]">Owner</b> – views every record (bookings, sales, helmets, reports) and adds new staff accounts, and is the only one who changes prices and fees.</p>
+              <p><b className="text-[#FF6B00]">Staff</b> – one role for everyone at the counter: confirm bookings, pick-up, returns & fees, helmets, extras stock and shop settings. Staff cannot change prices or fees.</p>
               <p className="text-gray-400">New staff sign in with their email and the password set here (at least 8 characters).</p>
             </div>
           </aside>
@@ -3044,7 +3045,7 @@ export default function StaffAdminPortal({ user, onNotify }) {
             <h2 className="font-heading font-extrabold text-2xl text-[#1F2328]">Shop Rules & Settings</h2>
             <div className="bg-white rounded-card border border-gray-200 p-5 shadow-sm space-y-4">
               {[
-                { key: 'late_fee_per_hour', label: 'Late Return Fee per Helmet per Hour (PHP)' },
+                { key: 'late_fee_per_hour', label: 'Late Return Fee per Helmet per Hour (PHP)', fee: true },
                 { key: 'grace_minutes', label: 'Grace Period After Due Time (Minutes)' },
                 { key: 'min_hours', label: 'Minimum Booking Hours' },
                 { key: 'no_show_minutes', label: 'No-Show Cancellation Threshold (Minutes)' },
@@ -3056,17 +3057,17 @@ export default function StaffAdminPortal({ user, onNotify }) {
                 { key: 'shop_facebook', label: 'Facebook Page (optional)', wide: true },
               ].map((item) => (
                 <div key={item.key} className="flex items-center justify-between border-b border-gray-100 pb-3">
-                  <label className="text-sm font-semibold text-gray-700">{item.label}</label>
+                  <label className="text-sm font-semibold text-gray-700">{item.label}{item.fee && <span className="ml-2 text-[10px] font-bold text-blue-700">Owner only</span>}</label>
                   <input
                     type="text"
-                    disabled={!canEdit}
+                    disabled={item.fee ? !canEditPrices : !canEdit}
                     value={editSettings[item.key] || ''}
                     onChange={(e) => setEditSettings({ ...editSettings, [item.key]: e.target.value })}
                     className={`${item.wide ? 'w-72' : 'w-44'} border border-gray-300 rounded px-3 py-1.5 text-sm ${item.wide ? '' : 'font-mono'} disabled:bg-gray-100`}
                   />
                 </div>
               ))}
-              {canEdit && (
+              {(canEdit || canEditPrices) && (
                 <button
                   type="button"
                   onClick={async () => {
@@ -3076,7 +3077,7 @@ export default function StaffAdminPortal({ user, onNotify }) {
                         body: { settings: editSettings },
                       });
                       loadAll();
-                      onNotify('Shop settings updated!', 'success');
+                      onNotify(isOwner ? 'Late fee updated!' : 'Shop settings updated!', 'success');
                     } catch (err) {
                       onNotify(err.message, 'error');
                     }
