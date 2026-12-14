@@ -305,7 +305,7 @@ try {
             }
             $pdo->prepare("UPDATE users SET email = ?, phone = ? WHERE id = ?")
                 ->execute([$email, $phone, $me['id']]);
-            $stmt = $pdo->prepare("SELECT id, " . nameSql() . " AS full_name, last_name, first_name, middle_initial, suffix, gender, email, phone, role, privacy_consent_at, terms_version, terms_accepted_at, is_active, created_at FROM users WHERE id = ?");
+            $stmt = $pdo->prepare("SELECT id, " . nameSql() . " AS full_name, last_name, first_name, middle_initial, suffix, email, phone, role, privacy_consent_at, terms_version, terms_accepted_at, is_active, created_at FROM users WHERE id = ?");
             $stmt->execute([$me['id']]);
             jsonResponse(['user' => $stmt->fetch(), 'message' => 'Profile updated.']);
             break;
@@ -628,7 +628,7 @@ try {
                 jsonResponse(['error' => 'The terms were updated. Please read the latest version.', 'terms_version' => TERMS_VERSION], 409);
             }
             recordTermsAcceptance($pdo, (int)$me['id'], !empty($body['scrolled_to_end']));
-            $u = $pdo->prepare("SELECT id, " . nameSql() . " AS full_name, last_name, first_name, middle_initial, suffix, gender, email, phone, role, privacy_consent_at, terms_version, terms_accepted_at, is_active, created_at FROM users WHERE id = ?");
+            $u = $pdo->prepare("SELECT id, " . nameSql() . " AS full_name, last_name, first_name, middle_initial, suffix, email, phone, role, privacy_consent_at, terms_version, terms_accepted_at, is_active, created_at FROM users WHERE id = ?");
             $u->execute([(int)$me['id']]);
             jsonResponse(['user' => $u->fetch(), 'message' => 'Thanks for accepting the terms.']);
             break;
@@ -639,7 +639,6 @@ try {
             $firstName = trim($body['first_name'] ?? '');
             $middleInitial = trim($body['middle_initial'] ?? '');
             $suffix = trim($body['suffix'] ?? '');
-            $gender = trim($body['gender'] ?? '');
             $fullName = trim($body['full_name'] ?? ($body['name'] ?? ''));
 
             $email = strtolower(trim($body['email'] ?? ''));
@@ -698,15 +697,14 @@ try {
             $hash = password_hash($password, PASSWORD_DEFAULT);
             $now = date('Y-m-d H:i:s');
             $stmt = $pdo->prepare("
-                INSERT INTO users (last_name, first_name, middle_initial, suffix, gender, email, phone, password_hash, role, privacy_consent_at, is_active, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'customer', ?, 1, ?)
+                INSERT INTO users (last_name, first_name, middle_initial, suffix, email, phone, password_hash, role, privacy_consent_at, is_active, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'customer', ?, 1, ?)
             ");
             $stmt->execute([
                 $lastName,
                 $firstName,
                 $middleInitial !== '' ? $middleInitial : null,
                 $suffix !== '' ? $suffix : null,
-                $gender !== '' ? $gender : null,
                 $email,
                 $phone,
                 $hash,
@@ -716,7 +714,7 @@ try {
             $id = (int)$pdo->lastInsertId();
             recordTermsAcceptance($pdo, $id, !empty($body['scrolled_to_end']));
 
-            $stmtU = $pdo->prepare("SELECT id, " . nameSql() . " AS full_name, last_name, first_name, middle_initial, suffix, gender, email, phone, role, privacy_consent_at, terms_version, terms_accepted_at, is_active, created_at FROM users WHERE id = ?");
+            $stmtU = $pdo->prepare("SELECT id, " . nameSql() . " AS full_name, last_name, first_name, middle_initial, suffix, email, phone, role, privacy_consent_at, terms_version, terms_accepted_at, is_active, created_at FROM users WHERE id = ?");
             $stmtU->execute([$id]);
             session_regenerate_id(true);
             $_SESSION['user_id'] = $id;            // signed in right after sign-up

@@ -16,7 +16,6 @@ CREATE TABLE users (
   first_name          VARCHAR(60)  NOT NULL,
   middle_initial      VARCHAR(10)  NULL,
   suffix              VARCHAR(20)  NULL,
-  gender              VARCHAR(30)  NULL,
   email               VARCHAR(150) NOT NULL UNIQUE,
   phone               VARCHAR(20)  NOT NULL UNIQUE,
   password_hash       VARCHAR(255) NOT NULL,

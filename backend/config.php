@@ -616,16 +616,22 @@ const DEACTIVATED_ERROR = 'This account has been deactivated. Please contact Hel
 const DELETED_ERROR = 'This account no longer exists. Please create a new account or contact HelmetHub staff.';
 
 /**
- * Ensure split name and gender columns exist on the users table for existing databases.
+ * Ensure split name columns exist on the users table for existing databases.
+ * The gender column is no longer collected, so an old one is removed.
  */
 function ensureUserProfileColumns(PDO $pdo): void {
     $driver = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
+    $userCols = $driver === 'sqlite'
+        ? array_column($pdo->query("PRAGMA table_xinfo(users)")->fetchAll(), 'name')
+        : array_column($pdo->query("SHOW COLUMNS FROM users")->fetchAll(), 'Field');
+    if (in_array('gender', $userCols, true)) {
+        $pdo->exec("ALTER TABLE users DROP COLUMN gender");
+    }
     $columns = [
         'last_name' => $driver === 'sqlite' ? 'TEXT NULL' : 'VARCHAR(60) NULL',
         'first_name' => $driver === 'sqlite' ? 'TEXT NULL' : 'VARCHAR(60) NULL',
         'middle_initial' => $driver === 'sqlite' ? 'TEXT NULL' : 'VARCHAR(10) NULL',
         'suffix' => $driver === 'sqlite' ? 'TEXT NULL' : 'VARCHAR(20) NULL',
-        'gender' => $driver === 'sqlite' ? 'TEXT NULL' : 'VARCHAR(30) NULL',
         // Sign-in protection: lock for 15 minutes after 5 wrong passwords in a row
         'failed_logins' => $driver === 'sqlite' ? 'INTEGER NOT NULL DEFAULT 0' : 'INT NOT NULL DEFAULT 0',
         'locked_until' => $driver === 'sqlite' ? 'TEXT NULL' : 'DATETIME NULL',
@@ -729,7 +735,6 @@ function initSqliteSchema(PDO $pdo): void {
           first_name TEXT NOT NULL,
           middle_initial TEXT NULL,
           suffix TEXT NULL,
-          gender TEXT NULL,
           email TEXT NOT NULL UNIQUE,
           phone TEXT NOT NULL UNIQUE,
           password_hash TEXT NOT NULL,
@@ -1210,7 +1215,7 @@ function currentUser(PDO $pdo): ?array {
     $cached = null;
     $uid = (int)($_SESSION['user_id'] ?? 0);
     if ($uid > 0) {
-        $stmt = $pdo->prepare("SELECT id, " . nameSql() . " AS full_name, last_name, first_name, middle_initial, suffix, gender, email, phone, role, privacy_consent_at, terms_version, terms_accepted_at, is_active, created_at FROM users WHERE id = ? AND is_active = 1");
+        $stmt = $pdo->prepare("SELECT id, " . nameSql() . " AS full_name, last_name, first_name, middle_initial, suffix, email, phone, role, privacy_consent_at, terms_version, terms_accepted_at, is_active, created_at FROM users WHERE id = ? AND is_active = 1");
         $stmt->execute([$uid]);
         $cached = $stmt->fetch() ?: null;
         if (!$cached) {
