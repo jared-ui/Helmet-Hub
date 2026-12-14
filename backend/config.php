@@ -134,6 +134,7 @@ function getDB(): PDO {
         ensureFeedbackColumns($pdo);
         ensureAccountStatus($pdo);
         ensureTermsTables($pdo);
+        migrateDeletedAccountNames($pdo);
         return $pdo;
     }
 }
@@ -259,7 +260,10 @@ function ensureDeleteRules(PDO $pdo): void {
         CREATE TABLE IF NOT EXISTS deleted_accounts (
           id                INT AUTO_INCREMENT PRIMARY KEY,
           user_id           INT NOT NULL,
-          full_name         VARCHAR(150) NOT NULL,
+          last_name         VARCHAR(60) NOT NULL,
+          first_name        VARCHAR(60) NOT NULL,
+          middle_initial    VARCHAR(10) NULL,
+          suffix            VARCHAR(20) NULL,
           role              VARCHAR(20) NOT NULL,
           bookings_deleted  INT NOT NULL DEFAULT 0,
           reason            VARCHAR(255) NULL,
@@ -267,6 +271,10 @@ function ensureDeleteRules(PDO $pdo): void {
           deleted_at        DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
         )
     ");
+
+    if (migrateDeletedAccountNames($pdo)) {
+        $pdo->exec("DROP TRIGGER IF EXISTS trg_users_before_delete");   // re-created below with the name parts
+    }
 
     $hasTrigger = $pdo->prepare("SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = ? AND TRIGGER_NAME = 'trg_users_before_delete'");
     $hasTrigger->execute([$db]);
@@ -282,8 +290,8 @@ function ensureDeleteRules(PDO $pdo): void {
                          AND status IN ('pending', 'confirmed', 'active', 'overdue')) THEN
                 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'This customer has a booking that is not finished yet. Finish or cancel it first.';
               END IF;
-              INSERT INTO deleted_accounts (user_id, full_name, role, bookings_deleted, reason, deleted_by, deleted_at)
-              VALUES (OLD.id, " . nameSql('OLD') . ", OLD.role,
+              INSERT INTO deleted_accounts (user_id, last_name, first_name, middle_initial, suffix, role, bookings_deleted, reason, deleted_by, deleted_at)
+              VALUES (OLD.id, OLD.last_name, OLD.first_name, OLD.middle_initial, OLD.suffix, OLD.role,
                       (SELECT COUNT(*) FROM bookings WHERE customer_id = OLD.id),
                       @hh_delete_reason, @hh_actor, NOW());
             END
@@ -297,7 +305,7 @@ function ensureDeleteRules(PDO $pdo): void {
  * SQLite fallback: the same steps by hand.
  */
 function deleteAccount(PDO $pdo, array $me, int $uid, string $reason): ?string {
-    $stmt = $pdo->prepare("SELECT id, role, " . nameSql() . " AS full_name FROM users WHERE id = ?");
+    $stmt = $pdo->prepare("SELECT id, role, last_name, first_name, middle_initial, suffix, " . nameSql() . " AS full_name FROM users WHERE id = ?");
     $stmt->execute([$uid]);
     $target = $stmt->fetch();
     if (!$target) return 'Account not found.';
@@ -354,13 +362,15 @@ function deleteAccount(PDO $pdo, array $me, int $uid, string $reason): ?string {
     }
     $pdo->exec("
         CREATE TABLE IF NOT EXISTS deleted_accounts (
-          id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, full_name TEXT NOT NULL, role TEXT NOT NULL,
+          id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, last_name TEXT NOT NULL, first_name TEXT NOT NULL,
+          middle_initial TEXT NULL, suffix TEXT NULL, role TEXT NOT NULL,
           bookings_deleted INTEGER NOT NULL DEFAULT 0, reason TEXT NULL, deleted_by INTEGER NULL,
           deleted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         )
     ");
-    $pdo->prepare("INSERT INTO deleted_accounts (user_id, full_name, role, bookings_deleted, reason, deleted_by, deleted_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
-        ->execute([$uid, $target['full_name'], $target['role'], $bookingsDeleted, $reason !== '' ? $reason : null, (int)$me['id'], date('Y-m-d H:i:s')]);
+    migrateDeletedAccountNames($pdo);
+    $pdo->prepare("INSERT INTO deleted_accounts (user_id, last_name, first_name, middle_initial, suffix, role, bookings_deleted, reason, deleted_by, deleted_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+        ->execute([$uid, $target['last_name'], $target['first_name'], $target['middle_initial'], $target['suffix'], $target['role'], $bookingsDeleted, $reason !== '' ? $reason : null, (int)$me['id'], date('Y-m-d H:i:s')]);
     $pdo->prepare("DELETE FROM users WHERE id = ?")->execute([$uid]);
     $pdo->commit();
     return null;
@@ -510,6 +520,36 @@ function splitNameParts(string $full): array {
     $last = implode(' ', $parts);
     if ($last === '') $last = $first;
     return [$first, $mi, $last, $suffix];
+}
+
+/**
+ * deleted_accounts used to keep one full_name text. It now keeps the same name parts as users
+ * (last_name, first_name, middle_initial, suffix). Old rows are split into parts, then full_name is dropped.
+ * Returns true when it changed the table.
+ */
+function migrateDeletedAccountNames(PDO $pdo): bool {
+    $sqlite = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'sqlite';
+    $cols = $sqlite
+        ? array_column($pdo->query("PRAGMA table_xinfo(deleted_accounts)")->fetchAll(), 'name')
+        : array_column($pdo->query("SHOW COLUMNS FROM deleted_accounts")->fetchAll(), 'Field');
+    if (!in_array('full_name', $cols, true)) return false;   // no table yet, or already done
+    $add = $sqlite
+        ? ['last_name' => 'TEXT NULL', 'first_name' => 'TEXT NULL', 'middle_initial' => 'TEXT NULL', 'suffix' => 'TEXT NULL']
+        : ['last_name' => 'VARCHAR(60) NULL AFTER user_id', 'first_name' => 'VARCHAR(60) NULL AFTER last_name',
+           'middle_initial' => 'VARCHAR(10) NULL AFTER first_name', 'suffix' => 'VARCHAR(20) NULL AFTER middle_initial'];
+    foreach ($add as $col => $def) {
+        if (!in_array($col, $cols, true)) $pdo->exec("ALTER TABLE deleted_accounts ADD COLUMN {$col} {$def}");
+    }
+    $upd = $pdo->prepare("UPDATE deleted_accounts SET last_name = ?, first_name = ?, middle_initial = ?, suffix = ? WHERE id = ?");
+    foreach ($pdo->query("SELECT id, full_name FROM deleted_accounts")->fetchAll() as $r) {
+        [$first, $mi, $last, $suffix] = splitNameParts((string)$r['full_name']);
+        $upd->execute([$last, $first, $mi !== '' ? $mi : null, $suffix !== '' ? $suffix : null, $r['id']]);
+    }
+    if (!$sqlite) {
+        $pdo->exec("ALTER TABLE deleted_accounts MODIFY last_name VARCHAR(60) NOT NULL, MODIFY first_name VARCHAR(60) NOT NULL");
+    }
+    $pdo->exec("ALTER TABLE deleted_accounts DROP COLUMN full_name");
+    return true;
 }
 
 /** Before full_name was removed: any account with an empty first / last name gets them from the old full_name. */

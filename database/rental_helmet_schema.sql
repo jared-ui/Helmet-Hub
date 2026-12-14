@@ -66,7 +66,10 @@ CREATE TABLE terms_acceptances (
 CREATE TABLE deleted_accounts (
   id                INT AUTO_INCREMENT PRIMARY KEY,
   user_id           INT NOT NULL,                 -- id the account had
-  full_name         VARCHAR(150) NOT NULL,
+  last_name         VARCHAR(60) NOT NULL,         -- name parts copied from users (the user row is gone)
+  first_name        VARCHAR(60) NOT NULL,
+  middle_initial    VARCHAR(10) NULL,
+  suffix            VARCHAR(20) NULL,
   role              VARCHAR(20) NOT NULL,
   bookings_deleted  INT NOT NULL DEFAULT 0,       -- bookings removed with it (customers)
   reason            VARCHAR(255) NULL,

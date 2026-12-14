@@ -466,7 +466,7 @@ try {
         case 'deleted_accounts': {
             requireRole($pdo, ['staff', 'admin']);
             $rows = $pdo->query("
-                SELECT d.id, d.user_id, d.full_name, d.role, d.bookings_deleted, d.reason, d.deleted_at,
+                SELECT d.id, d.user_id, " . nameSql('d') . " AS full_name, d.last_name, d.first_name, d.middle_initial, d.suffix, d.role, d.bookings_deleted, d.reason, d.deleted_at,
                        " . nameSql('a') . " AS deleted_by_name
                 FROM deleted_accounts d LEFT JOIN users a ON a.id = d.deleted_by
                 ORDER BY d.id DESC LIMIT 100

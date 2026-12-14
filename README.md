@@ -145,7 +145,7 @@ tick **rental_helmet** → Execute → Finish, then **Arrange → Auto-Layout**.
   - `charges` has exactly one parent (CHECK `chk_charges_one_parent`): a helmet line, an extra line, or the booking
     itself (late fee only). View `v_charges` shows the booking of every charge.
 - **Not violations (on purpose):** `booking_helmets.hourly_rate` / `deposit_amount` are the price **at booking time**, so old
-  receipts don't change when prices change; `deleted_accounts` keeps a name snapshot because the user row is gone.
+  receipts don't change when prices change; `deleted_accounts` keeps a copy of the name parts because the user row is gone.
   The booking totals (`rental_total`, `fees_total`, `hours`, …) are facts about the booking (they depend on its key, not on
   another column in the same row), saved so receipts and reports don't recalculate every line each time.
 
