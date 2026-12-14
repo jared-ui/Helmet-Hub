@@ -143,10 +143,14 @@ try {
         $ownerAccounts = in_array($action, ['account_status', 'account_delete'], true);
         // ...and replies to customer feedback
         $ownerReplies = $action === 'feedback_manage' && ($body['sub_action'] ?? '') === 'reply';
+        // ...and is the ONLY one who changes prices and fees (helmet rates, deposits, lost/damage fees,
+        // extras prices, late fee per hour). Staff cannot change any price or fee.
+        $ownerPrices = in_array($action, ['pricing_manage', 'settings_manage'], true)
+                    || ($action === 'extras_manage' && isset($body['price'], $body['lost_damage_fee']));
         $allowed = $method === 'GET' ? in_array($action, array_merge($ownerCanView, $ownerCanPost), true)
-                                     : (in_array($action, $ownerCanPost, true) || $ownerAddsStaff || $ownerReplies || $ownerAccounts);
+                                     : (in_array($action, $ownerCanPost, true) || $ownerAddsStaff || $ownerReplies || $ownerAccounts || $ownerPrices);
         if (!$allowed) {
-            jsonResponse(['error' => 'The owner account is view-only. Staff handle bookings, helmets, prices and settings.'], 403);
+            jsonResponse(['error' => 'The owner account is view-only here. Staff handle bookings, helmets and shop settings; the Owner changes prices and fees.'], 403);
         }
     }
 
@@ -1708,11 +1712,15 @@ try {
                 $price = isset($body['price']) ? (float)$body['price'] : null;
                 $lostFee = isset($body['lost_damage_fee']) ? (float)$body['lost_damage_fee'] : null;
 
-                if ($price !== null && $lostFee !== null) {
+                if ($price !== null || $lostFee !== null) {
+                    // prices and fees: Owner only (stock stays as it is)
+                    if ($me['role'] !== 'admin') jsonResponse(['error' => 'Only the Owner can change prices and fees.'], 403);
+                    if ($price === null || $lostFee === null) jsonResponse(['error' => 'Send both the price and the lost/damage fee.'], 400);
                     if ($price < 0 || $lostFee < 0) jsonResponse(['error' => 'Prices cannot be negative.'], 400);
-                    $pdo->prepare("UPDATE extras SET stock_qty = ?, price = ?, lost_damage_fee = ? WHERE id = ?")
-                        ->execute([$stockQty, $price, $lostFee, $extraId]);
+                    $pdo->prepare("UPDATE extras SET price = ?, lost_damage_fee = ? WHERE id = ?")
+                        ->execute([$price, $lostFee, $extraId]);
                 } else {
+                    if ($me['role'] !== 'staff') jsonResponse(['error' => 'Staff update extras stock.'], 403);
                     $pdo->prepare("UPDATE extras SET stock_qty = ? WHERE id = ?")
                         ->execute([$stockQty, $extraId]);
                 }
@@ -1723,10 +1731,10 @@ try {
         }
 
         // -----------------------------------------------------------------
-        // 10. PRICES & FEES, STAFF ACCOUNTS, SETTINGS, REPORTS (Staff change them; Owner only views)
+        // 10. PRICES & FEES (Owner only), STAFF ACCOUNTS, SETTINGS, REPORTS
         // -----------------------------------------------------------------
         case 'pricing_manage': {
-            requireRole($pdo, ['staff']);   // only Staff change prices (Owner is view-only)
+            requireRole($pdo, ['admin']);   // only the Owner changes prices and fees; Staff can only view them
             if ($method !== 'POST') jsonResponse(['error' => 'Use POST.'], 405);
 
             if (!empty($body['helmet_types'])) {
@@ -1809,6 +1817,17 @@ try {
                     }
                 }
                 $updates = is_array($body['settings'] ?? null) ? $body['settings'] : [];
+                // The late fee is a fee: only the Owner changes it. The Owner changes nothing else here.
+                $feeKeys = ['late_fee_per_hour'];
+                $current0 = getSettings($pdo);
+                foreach ($updates as $k => $v) {
+                    $changed = trim((string)$v) !== trim((string)($current0[$k] ?? ''));
+                    if (!$changed) continue;
+                    $isFee = in_array($k, $feeKeys, true);
+                    if ($isFee && $me['role'] !== 'admin') jsonResponse(['error' => 'Only the Owner can change the late fee.'], 403);
+                    if (!$isFee && $me['role'] !== 'staff') jsonResponse(['error' => 'Staff change the shop settings; the Owner only changes the late fee.'], 403);
+                }
+                $updates = array_filter($updates, fn($k) => in_array($k, $feeKeys, true) === ($me['role'] === 'admin'), ARRAY_FILTER_USE_KEY);
                 // Validate before saving
                 $limits = ['late_fee_per_hour' => [0, 10000], 'grace_minutes' => [0, 240], 'min_hours' => [1, 24], 'no_show_minutes' => [0, 600]];
                 foreach ($limits as $k => [$lo, $hi]) {
